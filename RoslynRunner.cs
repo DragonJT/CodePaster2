@@ -18,6 +18,9 @@ public class CompiledGameSession : IDisposable
 
     private readonly PropertyInfo? _screenWidthProp;
     private readonly PropertyInfo? _screenHeightProp;
+    private readonly PropertyInfo? _screenMousePosProp;
+    private readonly PropertyInfo? _screenMouseXProp;
+    private readonly PropertyInfo? _screenMouseYProp;
 
     public string ClassName { get; }
 
@@ -39,12 +42,22 @@ public class CompiledGameSession : IDisposable
 
         _screenWidthProp = screenType?.GetProperty("Width", BindingFlags.Public | BindingFlags.Static);
         _screenHeightProp = screenType?.GetProperty("Height", BindingFlags.Public | BindingFlags.Static);
+        _screenMousePosProp = screenType?.GetProperty("MousePosition", BindingFlags.Public | BindingFlags.Static);
+        _screenMouseXProp = screenType?.GetProperty("MouseX", BindingFlags.Public | BindingFlags.Static);
+        _screenMouseYProp = screenType?.GetProperty("MouseY", BindingFlags.Public | BindingFlags.Static);
     }
 
     public void SetViewportSize(int width, int height)
     {
         _screenWidthProp?.SetValue(null, width);
         _screenHeightProp?.SetValue(null, height);
+    }
+
+    public void SetMousePosition(System.Numerics.Vector2 localMousePos)
+    {
+        _screenMousePosProp?.SetValue(null, localMousePos);
+        _screenMouseXProp?.SetValue(null, localMousePos.X);
+        _screenMouseYProp?.SetValue(null, localMousePos.Y);
     }
 
     public void InvokeInit()
@@ -95,6 +108,7 @@ public static class RoslynRunner
         syntaxTrees.Add(CSharpSyntaxTree.ParseText(
             """
             using System;
+            using System.Numerics;
 
             [AttributeUsage(AttributeTargets.Class)]
             public sealed class MainAttribute : Attribute { }
@@ -103,10 +117,14 @@ public static class RoslynRunner
             {
                 public static int Width { get; internal set; }
                 public static int Height { get; internal set; }
+                public static Vector2 MousePosition { get; internal set; }
+                public static float MouseX { get; internal set; }
+                public static float MouseY { get; internal set; }
             }
             """,
             path: "__EmbeddedHostGlobals.g.cs"
         ));
+
 
         // 2. Gather metadata references
         var references = AppDomain.CurrentDomain.GetAssemblies()

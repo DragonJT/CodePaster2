@@ -79,9 +79,16 @@ public class RunGamePage : Page
 
         _session = result.Session;
 
+        // Calculate initial viewport dimensions and mouse coordinates before Init() runs
+        float viewX = 20f;
+        float viewY = 20f + Theme.RowHeight + ControlGap;
         int initialW = Math.Max(64, Raylib.GetScreenWidth() - 40);
         int initialH = Math.Max(64, Raylib.GetScreenHeight() - 40 - (int)Theme.RowHeight - (int)ControlGap);
+
         _session.SetViewportSize(initialW, initialH);
+
+        Vector2 rawMouse = Raylib.GetMousePosition();
+        _session.SetMousePosition(new Vector2(rawMouse.X - viewX, rawMouse.Y - viewY));
 
         try
         {
@@ -129,6 +136,17 @@ public class RunGamePage : Page
         _texHeight = height;
     }
 
+    private void UpdateSessionViewportAndMouse(Rectangle viewBounds)
+    {
+        if (_session == null) return;
+
+        _session.SetViewportSize(_texWidth, _texHeight);
+
+        Vector2 rawMouse = Raylib.GetMousePosition();
+        Vector2 localMouse = new Vector2(rawMouse.X - viewBounds.X, rawMouse.Y - viewBounds.Y);
+        _session.SetMousePosition(localMouse);
+    }
+
     public override void Update(Rectangle bounds)
     {
         float btnH = Theme.RowHeight;
@@ -156,7 +174,7 @@ public class RunGamePage : Page
         if (_session == null) return;
 
         EnsureRenderTextureSize((int)bounds.Width, (int)viewH);
-        _session.SetViewportSize(_texWidth, _texHeight);
+        UpdateSessionViewportAndMouse(viewBounds);
 
         try
         {
