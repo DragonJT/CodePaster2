@@ -9,8 +9,9 @@ public class BeginProjectPage : Page
     private readonly TextEditor _nameEditor;
     private readonly Button _startNewBtn;
     private readonly DropdownMenu _loadDropdown;
-
     private const float ControlGap = 12f;
+
+    public override bool ShowProjectHeader => false;
 
     public BeginProjectPage(AppState state) : base("Begin Project")
     {

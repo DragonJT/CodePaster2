@@ -11,11 +11,12 @@ class Program
         Color windowBg = new Color(20, 20, 22, 255);
 
         var state = new AppState();
-        var pages = new PageManager();
+        var pages = new PageManager(state);
 
         pages.AddPage(new BeginProjectPage(state));
         pages.AddPage(new ProjectViewPage(state));
         pages.AddPage(new PromptLogPage(state));
+        pages.AddPage(new RunGamePage(state));
 
         while (!Raylib.WindowShouldClose())
         {

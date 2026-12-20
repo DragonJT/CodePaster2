@@ -18,6 +18,7 @@ public class ProjectViewPage : Page
 
     private readonly AppState _state;
     private readonly CodeEditor _codeViewer;
+    private readonly TextEditor _consoleEditor;
     private readonly Button _newPromptBtn;
     private readonly Button _switchProjectBtn;
     private readonly DropdownMenu _loadDropdown;
@@ -30,10 +31,8 @@ public class ProjectViewPage : Page
     private float _treeScrollY = 0f;
     private int _hoveredRowIndex = -1;
 
-    // Roslyn Run Output Console
-    private string _runOutput = "";
+    private bool _hasConsoleMessage = false;
     private bool _runSucceeded = true;
-    private bool _isRunning = false;
 
     private const float Gap = 16f;
     private const float ControlGap = 8f;
@@ -55,6 +54,13 @@ public class ProjectViewPage : Page
             Text = "// Select a file from the project tree on the left...",
             IsFocused = false,
             IsReadOnly = true
+        };
+
+        _consoleEditor = new TextEditor(new Rectangle())
+        {
+            IsFocused = false,
+            IsReadOnly = true,
+            BackgroundColor = new Color(18, 18, 20, 255)
         };
 
         _newPromptBtn = new Button(new Rectangle(), "+ New Prompt")
@@ -88,8 +94,7 @@ public class ProjectViewPage : Page
 
             _selectedFile = _state.ProjectFiles.FirstOrDefault();
             _codeViewer.Text = _selectedFile?.Code ?? "// Loaded project has no files.";
-            _runOutput = $"Loaded '{selectedSave}' ({_state.PromptLogs.Count} prompt log(s) replayed).";
-            _runSucceeded = true;
+            SetConsoleMessage($"Loaded '{selectedSave}' ({_state.PromptLogs.Count} prompt log(s) replayed).", success: true);
         };
 
         _runBtn = new Button(new Rectangle(), "Run")
@@ -114,6 +119,18 @@ public class ProjectViewPage : Page
             : $"// Project '{_state.ProjectName}' has no files yet. Click '+ New Prompt' to begin!";
     }
 
+    private void SetConsoleMessage(string message, bool success)
+    {
+        _hasConsoleMessage = !string.IsNullOrEmpty(message);
+        _runSucceeded = success;
+
+        _consoleEditor.Text = message;
+        _consoleEditor.TextColor = success ? new Color(130, 210, 145, 255) : new Color(240, 110, 110, 255);
+        Color borderColor = success ? new Color(36, 98, 58, 255) : new Color(150, 45, 50, 255);
+        _consoleEditor.FocusedBorderColor = borderColor;
+        _consoleEditor.UnfocusedBorderColor = borderColor;
+    }
+
     private void RefreshSavedProjectsList()
     {
         _loadDropdown.Options.Clear();
@@ -126,30 +143,24 @@ public class ProjectViewPage : Page
             .ToList();
 
         if (files.Count == 0)
-        {
             _loadDropdown.Options.Add("(No saved projects)");
-        }
         else
-        {
             _loadDropdown.Options.AddRange(files!);
-        }
     }
 
-    private async void StartRoslynRun()
+    private void StartRoslynRun()
     {
-        if (_isRunning) return;
+        var checkResult = RoslynRunner.CompileGame(_state.ProjectFiles);
+        if (!checkResult.Success)
+        {
+            SetConsoleMessage(checkResult.Message, success: false);
+            return;
+        }
 
-        _isRunning = true;
-        _runBtn.Text = "Running...";
-        _runOutput = "Compiling with Roslyn...";
-        _runSucceeded = true;
-
-        RoslynRunResult result = await RoslynRunner.CompileAndRunAsync(_state.ProjectFiles);
-
-        _runOutput = result.Output;
-        _runSucceeded = result.Success;
-        _runBtn.Text = "Run";
-        _isRunning = false;
+        checkResult.Session?.Dispose();
+        _hasConsoleMessage = false;
+        _consoleEditor.Text = "";
+        Manager.SwitchTo<RunGamePage>();
     }
 
     private void RebuildVisibleTree()
@@ -240,7 +251,7 @@ public class ProjectViewPage : Page
         float btnHeight = Theme.RowHeight;
         float rowHeight = Theme.RowHeight;
 
-        // Top Toolbar: [+ New Prompt] on left; [Projects] [Load v] [Run] on right
+        // Top Toolbar
         float newPromptW = MeasureBtn(_newPromptBtn.Text);
         _newPromptBtn.Bounds = new Rectangle(bounds.X, bounds.Y, newPromptW, btnHeight);
         if (!_loadDropdown.IsOpen) _newPromptBtn.Update();
@@ -264,8 +275,8 @@ public class ProjectViewPage : Page
         }
         _loadDropdown.Update();
 
-        float consoleH = string.IsNullOrEmpty(_runOutput) ? 0f : 140f;
-        float consoleGap = string.IsNullOrEmpty(_runOutput) ? 0f : ControlGap;
+        float consoleH = _hasConsoleMessage ? 150f : 0f;
+        float consoleGap = _hasConsoleMessage ? ControlGap : 0f;
 
         float bodyY = bounds.Y + btnHeight + ControlGap;
         float bodyH = bounds.Height - btnHeight - ControlGap - consoleH - consoleGap;
@@ -310,6 +321,7 @@ public class ProjectViewPage : Page
                         _selectedFile = clicked.File;
                         _codeViewer.Text = _selectedFile.Code;
                         _codeViewer.IsFocused = true;
+                        _consoleEditor.IsFocused = false;
                     }
                 }
             }
@@ -320,6 +332,25 @@ public class ProjectViewPage : Page
         if (!_loadDropdown.IsOpen)
         {
             _codeViewer.Update();
+        }
+
+        // Update Read-Only Console Editor (supports selection & Ctrl+C copy)
+        if (_hasConsoleMessage)
+        {
+            Rectangle consoleBounds = new Rectangle(bounds.X, bodyY + bodyH + consoleGap, bounds.Width, consoleH);
+            _consoleEditor.Resize(consoleBounds);
+            if (!_loadDropdown.IsOpen)
+            {
+                _consoleEditor.Update();
+            }
+
+            if (Raylib.IsMouseButtonPressed(MouseButton.Left) && !_loadDropdown.IsOpen)
+            {
+                if (Raylib.CheckCollisionPointRec(mousePos, _consoleEditor.Bounds))
+                    _codeViewer.IsFocused = false;
+                else if (Raylib.CheckCollisionPointRec(mousePos, _codeViewer.Bounds))
+                    _consoleEditor.IsFocused = false;
+            }
         }
     }
 
@@ -333,8 +364,8 @@ public class ProjectViewPage : Page
         _loadDropdown.DrawTrigger();
         _runBtn.Draw();
 
-        float consoleH = string.IsNullOrEmpty(_runOutput) ? 0f : 140f;
-        float consoleGap = string.IsNullOrEmpty(_runOutput) ? 0f : ControlGap;
+        float consoleH = _hasConsoleMessage ? 150f : 0f;
+        float consoleGap = _hasConsoleMessage ? ControlGap : 0f;
 
         float bodyY = bounds.Y + btnHeight + ControlGap;
         float bodyH = bounds.Height - btnHeight - ControlGap - consoleH - consoleGap;
@@ -402,23 +433,10 @@ public class ProjectViewPage : Page
         // Draw Right Read-Only CodeEditor
         _codeViewer.Draw();
 
-        // Draw Bottom Roslyn Output Panel
-        if (!string.IsNullOrEmpty(_runOutput))
+        // Draw Read-Only Console TextEditor
+        if (_hasConsoleMessage)
         {
-            Rectangle consoleBounds = new Rectangle(bounds.X, bodyY + bodyH + consoleGap, bounds.Width, consoleH);
-            Raylib.DrawRectangleRec(consoleBounds, new Color(18, 18, 20, 255));
-            Raylib.DrawRectangleLinesEx(consoleBounds, 2, _runSucceeded ? new Color(36, 98, 58, 255) : new Color(150, 45, 50, 255));
-
-            Raylib.BeginScissorMode((int)consoleBounds.X + 8, (int)consoleBounds.Y + 6, (int)consoleBounds.Width - 16, (int)consoleBounds.Height - 12);
-
-            string[] lines = _runOutput.Split('\n');
-            Color outColor = _runSucceeded ? new Color(130, 210, 145, 255) : new Color(240, 110, 110, 255);
-            for (int i = 0; i < lines.Length; i++)
-            {
-                Raylib.DrawText(lines[i], (int)consoleBounds.X + 10, (int)consoleBounds.Y + 8 + i * (Theme.FontSize + 4), Theme.FontSize, outColor);
-            }
-
-            Raylib.EndScissorMode();
+            _consoleEditor.Draw();
         }
 
         // Draw Load Dropdown Popup ON TOP

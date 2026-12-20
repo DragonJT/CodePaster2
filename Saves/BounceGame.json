@@ -1,0 +1,37 @@
+{
+  "ProjectName": "BounceGame",
+  "PromptLogs": [
+    {
+      "TimestampUtc": "2026-12-20T14:57:50.7572754Z",
+      "Prompt": "create a simple bounce game.",
+      "Blocks": [
+        {
+          "ActionType": "New File",
+          "Context": {
+            "Folder": "",
+            "FileName": "BounceGame.cs",
+            "ClassName": "",
+            "MethodName": "",
+            "Code": "using System.Numerics;\nusing Raylib_cs;\n\npublic class BounceGame\n{\n    private Vector2 _pos = new Vector2(300, 200);\n    private Vector2 _vel = new Vector2(260, 210);\n\n    public void Init()\n    {\n        _pos = new Vector2(300, 200);\n    }\n\n    public void Update(float dt)\n    {\n        _pos \u002B= _vel * dt;\n\n        if (_pos.X \u003C 25 || _pos.X \u003E 900) _vel.X *= -1;\n        if (_pos.Y \u003C 25 || _pos.Y \u003E 500) _vel.Y *= -1;\n\n        if (Raylib.IsKeyDown(KeyboardKey.Right)) _pos.X \u002B= 200 * dt;\n        if (Raylib.IsKeyDown(KeyboardKey.Left)) _pos.X -= 200 * dt;\n    }\n\n    public void Draw()\n    {\n        Raylib.DrawCircleV(_pos, 25, Color.SkyBlue);\n        Raylib.DrawText(\u0022Use Left/Right arrows!\u0022, 20, 20, 24, Color.RayWhite);\n    }\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "TimestampUtc": "2026-12-20T15:01:41.6362463Z",
+      "Prompt": "",
+      "Blocks": [
+        {
+          "ActionType": "Add Attribute",
+          "Context": {
+            "Folder": "",
+            "FileName": "BounceGame.cs",
+            "ClassName": "BounceGame",
+            "MethodName": "",
+            "Code": "[Main]"
+          }
+        }
+      ]
+    }
+  ]
+}

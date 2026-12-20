@@ -1,0 +1,8 @@
+Write C# code using Raylib_cs for an embedded viewport runner. Follow these rules strictly:
+- Decorate the primary entry-point class with `[Main]` (no using needed for `[Main]`).
+- Give the `[Main]` class a public parameterless constructor and public `Init()`, `Update(float dt)`, and `Draw()` methods.
+- Use `Screen.Width` and `Screen.Height` (already provided globally) instead of `Raylib.GetScreenWidth()` or `Raylib.GetScreenHeight()`.
+- Fill and utilize the entire `Screen.Width` x `Screen.Height` viewport dynamically (scale layouts, arenas, and UI to fit the full screen area rather than hardcoding small fixed dimensions).
+- Do NOT call `Raylib.InitWindow()`, `Raylib.WindowShouldClose()`, `Raylib.BeginDrawing()`, `Raylib.EndDrawing()`, or `Raylib.CloseWindow()`.
+- Inside `Draw()`, only call Raylib drawing functions (e.g., `Raylib.DrawRectangle`, `Raylib.DrawCircleV`, `Raylib.DrawText`).
+- Keep each class in its own clean C# code block.

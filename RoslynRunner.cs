@@ -4,128 +4,202 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
-using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
-public class RoslynRunResult
+public class CompiledGameSession : IDisposable
+{
+    private readonly AssemblyLoadContext _loadContext;
+    private readonly object _instance;
+    private readonly MethodInfo? _initMethod;
+    private readonly MethodInfo? _updateMethod;
+    private readonly MethodInfo? _drawMethod;
+    private readonly bool _updateTakesDeltaTime;
+
+    private readonly PropertyInfo? _screenWidthProp;
+    private readonly PropertyInfo? _screenHeightProp;
+
+    public string ClassName { get; }
+
+    public CompiledGameSession(
+        AssemblyLoadContext loadContext,
+        object instance,
+        MethodInfo? initMethod,
+        MethodInfo? updateMethod,
+        MethodInfo? drawMethod,
+        Type? screenType)
+    {
+        _loadContext = loadContext;
+        _instance = instance;
+        _initMethod = initMethod;
+        _updateMethod = updateMethod;
+        _drawMethod = drawMethod;
+        _updateTakesDeltaTime = _updateMethod?.GetParameters().Length == 1;
+        ClassName = instance.GetType().Name;
+
+        _screenWidthProp = screenType?.GetProperty("Width", BindingFlags.Public | BindingFlags.Static);
+        _screenHeightProp = screenType?.GetProperty("Height", BindingFlags.Public | BindingFlags.Static);
+    }
+
+    public void SetViewportSize(int width, int height)
+    {
+        _screenWidthProp?.SetValue(null, width);
+        _screenHeightProp?.SetValue(null, height);
+    }
+
+    public void InvokeInit()
+    {
+        _initMethod?.Invoke(_instance, null);
+    }
+
+    public void InvokeUpdate(float dt)
+    {
+        if (_updateMethod == null) return;
+        object?[] args = _updateTakesDeltaTime ? new object?[] { dt } : Array.Empty<object?>();
+        _updateMethod.Invoke(_instance, args);
+    }
+
+    public void InvokeDraw()
+    {
+        _drawMethod?.Invoke(_instance, null);
+    }
+
+    public void Dispose()
+    {
+        _loadContext.Unload();
+    }
+}
+
+public class RoslynCompileResult
 {
     public bool Success { get; set; }
-    public string Output { get; set; } = "";
+    public string Message { get; set; } = "";
+    public CompiledGameSession? Session { get; set; }
 }
 
 public static class RoslynRunner
 {
-    public static Task<RoslynRunResult> CompileAndRunAsync(IEnumerable<InMemoryProjectFile> files)
+    public static RoslynCompileResult CompileGame(IEnumerable<InMemoryProjectFile> files)
     {
-        return Task.Run(() =>
+        var fileList = files.ToList();
+        if (fileList.Count == 0)
         {
-            var fileList = files.ToList();
-            if (fileList.Count == 0)
+            return new RoslynCompileResult { Success = false, Message = "No files in project to run." };
+        }
+
+        // 1. Parse all project files + inject [Main] attribute and Screen helper
+        var syntaxTrees = fileList
+            .Select(f => CSharpSyntaxTree.ParseText(f.Code, path: f.FullPath))
+            .ToList();
+
+        syntaxTrees.Add(CSharpSyntaxTree.ParseText(
+            """
+            using System;
+
+            [AttributeUsage(AttributeTargets.Class)]
+            public sealed class MainAttribute : Attribute { }
+
+            public static class Screen
             {
-                return new RoslynRunResult { Success = false, Output = "No files in project to run." };
+                public static int Width { get; internal set; }
+                public static int Height { get; internal set; }
             }
+            """,
+            path: "__EmbeddedHostGlobals.g.cs"
+        ));
 
-            // 1. Parse all project files into SyntaxTrees
-            var syntaxTrees = fileList
-                .Select(f => CSharpSyntaxTree.ParseText(f.Code, path: f.FullPath))
-                .ToList();
+        // 2. Gather metadata references
+        var references = AppDomain.CurrentDomain.GetAssemblies()
+            .Where(a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
+            .Select(a => MetadataReference.CreateFromFile(a.Location))
+            .Cast<MetadataReference>()
+            .ToList();
 
-            // 2. Gather metadata references from currently loaded assemblies (.NET Core, System.Numerics, Raylib_cs, etc.)
-            var references = AppDomain.CurrentDomain.GetAssemblies()
-                .Where(a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
-                .Select(a => MetadataReference.CreateFromFile(a.Location))
-                .Cast<MetadataReference>()
-                .ToList();
+        // 3. Compile as a DLL
+        var compilation = CSharpCompilation.Create(
+            assemblyName: $"DynamicGame_{Guid.NewGuid():N}",
+            syntaxTrees: syntaxTrees,
+            references: references,
+            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+        );
 
-            // 3. Compile in-memory as a Console Application (supports both Program.Main and top-level statements)
-            var compilation = CSharpCompilation.Create(
-                assemblyName: $"DynamicProject_{Guid.NewGuid():N}",
-                syntaxTrees: syntaxTrees,
-                references: references,
-                options: new CSharpCompilationOptions(OutputKind.ConsoleApplication)
-            );
+        using var peStream = new MemoryStream();
+        var emitResult = compilation.Emit(peStream);
 
-            using var peStream = new MemoryStream();
-            var emitResult = compilation.Emit(peStream);
-
-            if (!emitResult.Success)
-            {
-                var errors = emitResult.Diagnostics
-                    .Where(d => d.Severity == DiagnosticSeverity.Error)
-                    .Select(d =>
-                    {
-                        var lineSpan = d.Location.GetLineSpan();
-                        string file = Path.GetFileName(lineSpan.Path);
-                        int line = lineSpan.StartLinePosition.Line + 1;
-                        return $"[Error] {file} (Line {line}): {d.GetMessage()}";
-                    });
-
-                return new RoslynRunResult
+        if (!emitResult.Success)
+        {
+            var errors = emitResult.Diagnostics
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .Select(d =>
                 {
-                    Success = false,
-                    Output = string.Join("\n", errors)
-                };
-            }
+                    var lineSpan = d.Location.GetLineSpan();
+                    string file = Path.GetFileName(lineSpan.Path);
+                    int line = lineSpan.StartLinePosition.Line + 1;
+                    return $"[Error] {file} (Line {line}): {d.GetMessage()}";
+                });
 
-            // 4. Load compiled assembly in an isolated collectible AssemblyLoadContext and execute EntryPoint
-            peStream.Seek(0, SeekOrigin.Begin);
-            var loadContext = new AssemblyLoadContext("RunContext", isCollectible: true);
-            var originalOut = Console.Out;
-            using var outputWriter = new StringWriter();
-
-            try
+            return new RoslynCompileResult
             {
-                Assembly assembly = loadContext.LoadFromStream(peStream);
-                MethodInfo? entryPoint = assembly.EntryPoint;
+                Success = false,
+                Message = string.Join("\n", errors)
+            };
+        }
 
-                if (entryPoint == null)
-                {
-                    return new RoslynRunResult
-                    {
-                        Success = false,
-                        Output = "Compilation succeeded, but no Main() entry point was found."
-                    };
-                }
+        // 4. Load assembly, locate [Main] class and injected Screen type
+        peStream.Seek(0, SeekOrigin.Begin);
+        var loadContext = new AssemblyLoadContext("GameRunContext", isCollectible: true);
 
-                Console.SetOut(outputWriter);
+        try
+        {
+            Assembly assembly = loadContext.LoadFromStream(peStream);
+            Type? screenType = assembly.GetType("Screen");
 
-                object?[] parameters = entryPoint.GetParameters().Length == 0
-                    ? Array.Empty<object?>()
-                    : new object?[] { Array.Empty<string>() };
+            Type? gameType = assembly.GetTypes()
+                .FirstOrDefault(t =>
+                    t.IsClass &&
+                    !t.IsAbstract &&
+                    t.GetCustomAttributes(inherit: false)
+                    .Any(attr => attr.GetType().Name is "MainAttribute" or "Main"))
+                ?? assembly.GetTypes().FirstOrDefault(t =>
+                    t.IsClass &&
+                    !t.IsAbstract &&
+                    t.GetConstructor(Type.EmptyTypes) != null &&
+                    (t.GetMethod("Draw", Type.EmptyTypes) != null ||
+                    t.GetMethod("Update", Type.EmptyTypes) != null ||
+                    t.GetMethod("Update", new[] { typeof(float) }) != null));
 
-                entryPoint.Invoke(null, parameters);
-
-                string stdout = outputWriter.ToString();
-                return new RoslynRunResult
-                {
-                    Success = true,
-                    Output = string.IsNullOrWhiteSpace(stdout)
-                        ? "Program ran and exited cleanly (no console output)."
-                        : stdout.TrimEnd()
-                };
-            }
-            catch (TargetInvocationException tie)
+            if (gameType == null)
             {
-                return new RoslynRunResult
-                {
-                    Success = false,
-                    Output = $"[Runtime Exception] {tie.InnerException?.GetType().Name}: {tie.InnerException?.Message}"
-                };
-            }
-            catch (Exception ex)
-            {
-                return new RoslynRunResult
-                {
-                    Success = false,
-                    Output = $"[Execution Error] {ex.Message}"
-                };
-            }
-            finally
-            {
-                Console.SetOut(originalOut);
                 loadContext.Unload();
+                return new RoslynCompileResult
+                {
+                    Success = false,
+                    Message = "No [Main] class (or class with Update/Draw) was found."
+                };
             }
-        });
+
+            object instance = Activator.CreateInstance(gameType)!;
+            MethodInfo? initMethod = gameType.GetMethod("Init", Type.EmptyTypes);
+            MethodInfo? updateMethod = gameType.GetMethod("Update", new[] { typeof(float) })
+                                    ?? gameType.GetMethod("Update", Type.EmptyTypes);
+            MethodInfo? drawMethod = gameType.GetMethod("Draw", Type.EmptyTypes);
+
+            var session = new CompiledGameSession(loadContext, instance, initMethod, updateMethod, drawMethod, screenType);
+            return new RoslynCompileResult
+            {
+                Success = true,
+                Message = $"Running {gameType.Name}...",
+                Session = session
+            };
+        }
+        catch (Exception ex)
+        {
+            loadContext.Unload();
+            return new RoslynCompileResult
+            {
+                Success = false,
+                Message = $"[Load Error] {ex.Message}"
+            };
+        }
     }
 }

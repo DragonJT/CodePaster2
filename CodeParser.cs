@@ -340,4 +340,99 @@ public static class CodeParser
         var updatedRoot = targetRoot.AddUsings(newDirectives.ToArray());
         return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
     }
+
+    public static string AddAttributesToType(string existingFileCode, string targetTypeName, string snippetCode)
+    {
+        if (string.IsNullOrWhiteSpace(snippetCode))
+            return existingFileCode;
+
+        existingFileCode = existingFileCode.Replace("\r\n", "\n").Replace("\r", "\n");
+
+        var targetTree = CSharpSyntaxTree.ParseText(existingFileCode);
+        var targetRoot = targetTree.GetCompilationUnitRoot();
+
+        var targetType = targetRoot.DescendantNodes()
+            .OfType<BaseTypeDeclarationSyntax>()
+            .FirstOrDefault(t => t.Identifier.Text.Equals(targetTypeName, StringComparison.Ordinal));
+
+        if (targetType == null)
+            return existingFileCode;
+
+        // Collect existing attribute names on the target class to prevent duplicates
+        var existingAttrNames = new HashSet<string>(
+            targetType.AttributeLists
+                .SelectMany(list => list.Attributes)
+                .Select(attr => NormalizeAttributeName(attr.Name.ToString())),
+            StringComparer.Ordinal
+        );
+
+        // Parse attribute lists from the snippet (wraps in a dummy class so Roslyn parses [Attr] cleanly)
+        string wrappedSnippet = $"{snippetCode}\nclass __Dummy {{ }}";
+        var snippetTree = CSharpSyntaxTree.ParseText(wrappedSnippet);
+        var snippetRoot = snippetTree.GetCompilationUnitRoot();
+
+        var parsedAttributes = snippetRoot.DescendantNodes()
+            .OfType<BaseTypeDeclarationSyntax>()
+            .FirstOrDefault()
+            ?.AttributeLists
+            .SelectMany(list => list.Attributes)
+            .ToList() ?? new List<AttributeSyntax>();
+
+        // Fallback: if user typed bare identifier(s) without brackets like "Main"
+        if (parsedAttributes.Count == 0)
+        {
+            foreach (string rawLine in snippetCode.Split('\n'))
+            {
+                string cleaned = rawLine.Trim().Trim('[', ']').Trim();
+                if (string.IsNullOrWhiteSpace(cleaned)) continue;
+
+                var fallbackAttr = SyntaxFactory.Attribute(SyntaxFactory.ParseName(cleaned));
+                parsedAttributes.Add(fallbackAttr);
+            }
+        }
+
+        // Detect indentation of the target class declaration
+        string indent = "";
+        var leadingWs = targetType.GetLeadingTrivia().LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
+        if (!string.IsNullOrEmpty(leadingWs.ToString()))
+            indent = leadingWs.ToString();
+
+        var newAttributeLists = new List<AttributeListSyntax>();
+
+        foreach (var attr in parsedAttributes)
+        {
+            string normalizedName = NormalizeAttributeName(attr.Name.ToString());
+            if (!existingAttrNames.Add(normalizedName)) continue;
+
+            var attrList = SyntaxFactory.AttributeList(SyntaxFactory.SingletonSeparatedList(attr))
+                .WithLeadingTrivia(SyntaxFactory.Whitespace(indent))
+                .WithTrailingTrivia(SyntaxFactory.LineFeed);
+
+            newAttributeLists.Add(attrList);
+        }
+
+        if (newAttributeLists.Count == 0)
+            return existingFileCode;
+
+        // Move any leading comments/blank lines above the class onto the first new attribute list
+        var originalLeadingTrivia = targetType.GetLeadingTrivia();
+        newAttributeLists[0] = newAttributeLists[0].WithLeadingTrivia(originalLeadingTrivia);
+
+        // Ensure the class declaration itself starts cleanly with its indentation on the line after the attribute
+        var updatedTargetType = targetType
+            .WithLeadingTrivia(SyntaxFactory.Whitespace(indent))
+            .AddAttributeLists(newAttributeLists.ToArray());
+
+        var updatedRoot = targetRoot.ReplaceNode(targetType, updatedTargetType);
+        return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
+    }
+
+    private static string NormalizeAttributeName(string name)
+    {
+        string trimmed = name.Trim();
+        return trimmed.EndsWith("Attribute", StringComparison.Ordinal)
+            ? trimmed[..^"Attribute".Length]
+            : trimmed;
+    }
+
 }

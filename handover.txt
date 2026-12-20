@@ -1,0 +1,44 @@
+# AI Code Studio — Technical Handover
+
+## 1. Project Overview
+* **Purpose**: An event-sourced, dark-mode desktop IDE/notebook for manually logging AI chatbot prompts alongside the C# code snippets they produce. Rather than saving raw source files, the app persists only the sequence of prompt logs (`PromptLogs`) to JSON and reconstructs the project in memory by replaying AST code modifications—then compiles and executes the resulting project in memory.
+* **Tech Stack & NuGet Packages**:
+  * **Language / Runtime**: C# (.NET 8+)
+  * **UI & Rendering**: `Raylib-cs` (custom immediate-mode/retained hybrid widgets, scissor-clipped viewports, maximized/resizable window)
+  * **C# Parsing, AST Manipulation & Execution**: `Microsoft.CodeAnalysis.CSharp` (Roslyn `CSharpSyntaxTree`, `SyntaxFactory`, `CSharpCompilation`, collectible `AssemblyLoadContext`)
+
+---
+
+## 2. File Map
+*(Note: `SaveProjectPage.cs` and `ProjectManifest.cs` were superseded by `BeginProjectPage.cs` and in-memory `AppState.cs`, bringing the active codebase to 15 files.)*
+
+1. **`Program.cs`**: Initializes the maximized, resizable Raylib dark-mode window, instantiates `AppState` and `PageManager`, registers the three pages (`BeginProjectPage`, `ProjectViewPage`, `PromptLogPage`), and runs the 60 FPS update/draw loop.
+2. **`Theme.cs`**: Static styling class holding the global `FontSize` (default `22`), dynamic `RowHeight` (`FontSize + 16f`), and dark-mode color palette consumed directly by all widgets.
+3. **`TextEditor.cs`**: Custom multi-line text box supporting Unicode typing, clipboard (`Ctrl+C`/`X`/`V` with `\r\n` -> `\n` normalization), 4-space `Tab`, drag/Shift selection, auto-scrolling, and `IsReadOnly` mode.
+4. **`CodeEditor.cs`**: Subclass of `TextEditor` that overrides `DrawLineText` to apply C# syntax highlighting (keywords, types, strings, comments, numbers).
+5. **`Button.cs`**: Dark-mode rounded button widget handling hover/pressed/disabled states, centered text rendering via `Theme.FontSize`, and `OnClick` events.
+6. **`DropdownMenu.cs`**: Reusable dropdown button + auto-flipping popup menu component that renders its trigger inside scissor clips and its floating list on top of other UI.
+7. **`Page.cs`**: Defines the abstract `Page` base class (`OnEnter`, `OnExit`, `Update`, `Draw`) and the headless `PageManager` router (full-screen bounds with no top tab bar).
+8. **`AppState.cs`**: Central state container holding the active `ProjectName`, in-memory `ProjectFolders`/`ProjectFiles`, event-sourced `PromptLogs`, JSON save/load methods targeting `Directory.GetCurrentDirectory()/Saves/`, and `RebuildProjectFromLogs()`.
+9. **`BeginProjectPage.cs`**: Startup screen where the user enters a new project name (or loads an existing `.json` save from `Saves/`) before transitioning to `ProjectViewPage`.
+10. **`ProjectViewPage.cs`**: Split-pane workspace featuring a collapsible folder/file tree on the left, a read-only `CodeEditor` on the right, top toolbar buttons (`+ New Prompt`, `Projects`, `Load v`, `Run`), and a bottom Roslyn output console.
+11. **`PromptLogPage.cs`**: Label-free, vertically scrolling page containing the prompt editor and a dynamic list of code blocks; discovers all `IModification` classes via reflection, commits blocks to `AppState`, auto-saves to JSON, clears the draft, and routes back to `ProjectViewPage`.
+12. **`IModification.cs`**: Defines `ModificationContext` and the `IModification` strategy contract (`GetTargetOptions`, `TryAutoSelectTarget`, `OnTargetSelected`, `Apply`) used by `PromptLogPage` and `AppState` replay.
+13. **`Modifications.cs`**: Contains the 5 concrete `IModification` strategies (`NewFileModification`, `ReplaceFileModification`, `InsertMethodModification`, `ReplaceMethodModification`, and `AddUsingModification`).
+14. **`CodeParser.cs`**: Static Roslyn utility class for extracting top-level type/method names and performing AST transformations (`InsertMembersIntoType`, `ReplaceMethodInType`, `AddUsingsToFile`).
+15. **`RoslynRunner.cs`**: Compiles all `InMemoryProjectFile` entries into an in-memory console assembly via `CSharpCompilation`, captures `Console.Out` or compiler diagnostics, and executes `Main()` inside a collectible `AssemblyLoadContext`.
+
+---
+
+## 3. Data Flow & Architecture Rules
+* **Event-Sourced Persistence (`AppState`)**:
+  * Saves are stored as `{Directory.GetCurrentDirectory()}/Saves/{ProjectName}.json` containing only `ProjectName` and `List<PromptLogEntry>`.
+  * Loading a `.json` file clears `ProjectFiles` and replays every `PromptLogEntry` sequentially through reflection-instantiated `IModification` classes (`RebuildProjectFromLogs()`).
+* **Read-Only Project View**:
+  * `ProjectViewPage` sets `_codeViewer.IsReadOnly = true` (allowing scrolling, drag-selection, and `Ctrl+C`, while blocking direct edits) so the in-memory files never drift out of sync with `PromptLogs`.
+* **Reflection-Driven Extensibility (`IModification`)**:
+  * `PromptLogPage` scans loaded assemblies at startup for all non-abstract `IModification` implementations, sorted by `Order`. Adding a new modification type requires only creating a new class implementing `IModification`.
+* **UI & Line-Ending Conventions**:
+  * **No text labels** on `PromptLogPage`; buttons dynamically measure their widths using `Raylib.MeasureText(text, Theme.FontSize) + 28f` and heights via `Theme.RowHeight`.
+  * **Line endings**: All text inputs and Roslyn outputs normalize `\r\n` to `\n` (`SyntaxFactory.LineFeed`) because Raylib's default bitmap font renders stray `\r` characters as `?`.
+  * **Nested Scissor Clipping**: Because `TextEditor.Draw()` calls `Raylib.EndScissorMode()`, scrolling pages (`PromptLogPage`) immediately re-assert their outer `Raylib.BeginScissorMode(...)` after each editor draws.

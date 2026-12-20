@@ -1,9 +1,11 @@
+using System;
 using System.Collections.Generic;
 using Raylib_cs;
 
 public abstract class Page
 {
     public string Title { get; }
+    public virtual bool ShowProjectHeader => true;
     protected PageManager Manager { get; private set; } = null!;
 
     protected Page(string title)
@@ -21,10 +23,16 @@ public abstract class Page
 
 public class PageManager
 {
+    private readonly AppState _state;
     private readonly List<Page> _pages = new();
     private int _activeIndex = 0;
 
     public Page ActivePage => _pages[_activeIndex];
+
+    public PageManager(AppState state)
+    {
+        _state = state;
+    }
 
     public void AddPage(Page page)
     {
@@ -59,7 +67,19 @@ public class PageManager
     public void Draw(int margin = 20)
     {
         if (_pages.Count == 0) return;
-        ActivePage.Draw(GetContentBounds(margin));
+
+        Rectangle contentBounds = GetContentBounds(margin);
+        ActivePage.Draw(contentBounds);
+
+        // Draw centered project name on the exact same top row as the page's top buttons
+        if (ActivePage.ShowProjectHeader && !string.IsNullOrWhiteSpace(_state.ProjectName))
+        {
+            int textWidth = Raylib.MeasureText(_state.ProjectName, Theme.FontSize);
+            int textX = (int)(contentBounds.X + (contentBounds.Width - textWidth) / 2f);
+            int textY = (int)(contentBounds.Y + (Theme.RowHeight - Theme.FontSize) / 2f);
+
+            Raylib.DrawText(_state.ProjectName, textX, textY, Theme.FontSize, Theme.TextPrimary);
+        }
     }
 
     private static Rectangle GetContentBounds(int margin)
@@ -72,3 +92,4 @@ public class PageManager
         );
     }
 }
+

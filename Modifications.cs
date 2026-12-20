@@ -330,3 +330,85 @@ public class AddUsingModification : IModification
         return true;
     }
 }
+
+// 6. ADD ATTRIBUTE
+public class AddAttributeModification : IModification
+{
+    public string DisplayName => "Add Attribute";
+    public int Order => 6;
+    public bool ShowFolderSelector => false;
+    public string TargetPlaceholder => "Select Class v";
+
+    private static List<(string ClassName, InMemoryProjectFile File, string Label)> GetClasses(AppState state)
+    {
+        var list = new List<(string, InMemoryProjectFile, string)>();
+        foreach (var file in state.ProjectFiles)
+        {
+            foreach (string cls in CodeParser.GetTypeNames(file.Code))
+            {
+                list.Add((cls, file, $"{cls} ({file.FullPath})"));
+            }
+        }
+        return list;
+    }
+
+    public List<string> GetTargetOptions(AppState state, string snippetCode)
+    {
+        var classes = GetClasses(state);
+        if (classes.Count == 0)
+            return new List<string> { "(No classes in project)" };
+
+        return classes.Select(c => c.Label).ToList();
+    }
+
+    public bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel)
+    {
+        // Auto-select if there is only 1 class in the project and none is selected yet
+        if (string.IsNullOrEmpty(context.ClassName))
+        {
+            var classes = GetClasses(state);
+            if (classes.Count == 1)
+            {
+                var onlyClass = classes[0];
+                context.Folder = onlyClass.File.Folder;
+                context.FileName = onlyClass.File.FileName;
+                context.ClassName = onlyClass.ClassName;
+                displayLabel = $"{onlyClass.Label} v";
+                return true;
+            }
+        }
+
+        displayLabel = "";
+        return false;
+    }
+
+    public void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel)
+    {
+        var match = GetClasses(state).FirstOrDefault(c =>
+            c.Label.Equals(selectedOption, StringComparison.OrdinalIgnoreCase));
+
+        if (match.File != null)
+        {
+            context.Folder = match.File.Folder;
+            context.FileName = match.File.FileName;
+            context.ClassName = match.ClassName;
+            displayLabel = $"{match.Label} v";
+            return;
+        }
+        displayLabel = TargetPlaceholder;
+    }
+
+    public bool Apply(AppState state, ModificationContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.FileName) || string.IsNullOrWhiteSpace(context.ClassName))
+            return false;
+
+        var existingFile = state.ProjectFiles.FirstOrDefault(f =>
+            f.Folder == context.Folder && f.FileName == context.FileName);
+
+        if (existingFile == null) return false;
+
+        existingFile.Code = CodeParser.AddAttributesToType(existingFile.Code, context.ClassName, context.Code);
+        return true;
+    }
+}
