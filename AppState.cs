@@ -47,6 +47,18 @@ public class AppState
     public string CurrentPrompt { get; set; } = "";
     public List<CodeBlockData> CodeBlocks { get; } = new();
 
+    [System.Text.Json.Serialization.JsonIgnore]
+    public PromptLogEntry? SelectedLogToView { get; set; }
+
+    public void RemovePromptLogAndRebuild(PromptLogEntry entry)
+    {
+        if (PromptLogs.Remove(entry))
+        {
+            RebuildProjectFromLogs();
+            SavePromptLogsToFile(ProjectName);
+        }
+    }
+
     public static string GetSavesFolder()
     {
         string dir = Path.Combine(Directory.GetCurrentDirectory(), "Saves");

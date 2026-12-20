@@ -7,6 +7,16 @@ public class ModificationContext
     public string ClassName { get; set; } = "";
     public string MethodName { get; set; } = "";
     public string Code { get; set; } = "";
+
+    // Maps a source method name in the snippet -> selected target label (e.g., "Update" -> "Player.Update() (Player.cs)")
+    public Dictionary<string, string> MethodMappings { get; set; } = new();
+}
+
+public class SecondaryTargetSpec
+{
+    public string Key { get; set; } = "";
+    public string CurrentLabel { get; set; } = "";
+    public List<string> Options { get; set; } = new();
 }
 
 public interface IModification
@@ -14,25 +24,16 @@ public interface IModification
     string DisplayName { get; }
     int Order { get; }
     bool ShowFolderSelector { get; }
+    bool ShowPrimaryTarget { get; }
     string TargetPlaceholder { get; }
 
-    /// <summary>
-    /// Populates the target dropdown options based on the current code snippet and project state.
-    /// </summary>
     List<string> GetTargetOptions(AppState state, string snippetCode);
-
-    /// <summary>
-    /// Optional auto-selection when no target is chosen yet (returns true if a target was matched).
-    /// </summary>
     bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel);
-
-    /// <summary>
-    /// Updates context fields when the user picks an option from the target dropdown.
-    /// </summary>
     void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel);
 
-    /// <summary>
-    /// Executes the modification against AppState. Returns true if applied successfully.
-    /// </summary>
+    // Optional extra dropdowns (used by Replace Methods to show a dropdown per detected method)
+    List<SecondaryTargetSpec> GetSecondaryTargets(AppState state, ModificationContext context) => new();
+    void OnSecondaryTargetSelected(AppState state, string key, string selectedOption, ModificationContext context) { }
+
     bool Apply(AppState state, ModificationContext context);
 }

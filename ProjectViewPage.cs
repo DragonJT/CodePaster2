@@ -20,6 +20,7 @@ public class ProjectViewPage : Page
     private readonly CodeEditor _codeViewer;
     private readonly TextEditor _consoleEditor;
     private readonly Button _newPromptBtn;
+    private readonly Button _undoBtn;
     private readonly Button _switchProjectBtn;
     private readonly DropdownMenu _loadDropdown;
     private readonly Button _runBtn;
@@ -69,6 +70,9 @@ public class ProjectViewPage : Page
             HoverColor = Theme.AccentHover
         };
         _newPromptBtn.OnClick += () => Manager.SwitchTo<PromptLogPage>();
+
+        _undoBtn = new Button(new Rectangle(), "Undo");
+        _undoBtn.OnClick += () => Manager.SwitchTo<UndoPage>();
 
         _switchProjectBtn = new Button(new Rectangle(), "Projects")
         {
@@ -254,7 +258,12 @@ public class ProjectViewPage : Page
         // Top Toolbar
         float newPromptW = MeasureBtn(_newPromptBtn.Text);
         _newPromptBtn.Bounds = new Rectangle(bounds.X, bounds.Y, newPromptW, btnHeight);
-        if (!_loadDropdown.IsOpen) _newPromptBtn.Update();
+
+        float undoW = MeasureBtn(_undoBtn.Text);
+        _undoBtn.Bounds = new Rectangle(bounds.X + newPromptW + ControlGap, bounds.Y, undoW, btnHeight);
+
+        _newPromptBtn.Update();
+        _undoBtn.Update();
 
         float runW = MeasureBtn(_runBtn.Text);
         float loadW = MeasureBtn(_loadDropdown.TriggerButton.Text);
@@ -360,6 +369,7 @@ public class ProjectViewPage : Page
         float rowHeight = Theme.RowHeight;
 
         _newPromptBtn.Draw();
+        _undoBtn.Draw();
         _switchProjectBtn.Draw();
         _loadDropdown.DrawTrigger();
         _runBtn.Draw();

@@ -15,6 +15,7 @@ public class ProjectMethodInfo
 
 public static class CodeParser
 {
+    
     /// <summary>
     /// Returns ".cs" filenames for all top-level types (class, struct, interface, enum, record) in the given code.
     /// </summary>
@@ -78,34 +79,231 @@ public static class CodeParser
     }
 
     /// <summary>
-    /// Extracts method names from a pasted snippet (supports both standalone methods and methods wrapped in a class).
+    /// Extracts method names from a pasted snippet (handles standalone methods with parameters as well as class-wrapped methods).
     /// </summary>
     public static List<string> GetMethodNamesFromSnippet(string snippetCode)
     {
-        if (string.IsNullOrWhiteSpace(snippetCode))
-            return new List<string>();
-
-        var tree = CSharpSyntaxTree.ParseText(snippetCode);
-        var root = tree.GetCompilationUnitRoot();
-
-        var names = root.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>()
+        return ExtractAllMethodsFromSnippet(snippetCode)
             .Select(m => m.Identifier.Text)
+            .Distinct()
             .ToList();
+    }
 
-        // Roslyn parses standalone methods with access modifiers or bodies at root level as GlobalStatementSyntax
-        if (names.Count == 0)
+    /// <summary>
+    /// Replaces multiple methods in a single file based on a mapping of (SnippetMethodName -> (TargetClassName, TargetMethodName)).
+    /// </summary>
+    public static string ReplaceMultipleMethodsInFile(
+        string existingFileCode,
+        string snippetCode,
+        IEnumerable<(string SnippetMethodName, string TargetClassName, string TargetMethodName)> replacements)
+    {
+        if (string.IsNullOrWhiteSpace(existingFileCode) || string.IsNullOrWhiteSpace(snippetCode))
+            return existingFileCode;
+
+        existingFileCode = existingFileCode.Replace("\r\n", "\n").Replace("\r", "\n");
+        snippetCode = snippetCode.Replace("\r\n", "\n").Replace("\r", "\n");
+
+        var snippetMethods = ExtractAllMethodsFromSnippet(snippetCode);
+        if (snippetMethods.Count == 0)
+            return existingFileCode;
+
+        var targetTree = CSharpSyntaxTree.ParseText(existingFileCode);
+        var targetRoot = targetTree.GetCompilationUnitRoot();
+
+        var nodeMap = new Dictionary<MethodDeclarationSyntax, MethodDeclarationSyntax>();
+
+        foreach (var (snippetMethodName, targetClassName, targetMethodName) in replacements)
         {
-            foreach (var global in root.Members.OfType<GlobalStatementSyntax>())
+            var replacementMethod = snippetMethods.FirstOrDefault(m =>
+                m.Identifier.Text.Equals(snippetMethodName, StringComparison.Ordinal));
+            if (replacementMethod == null) continue;
+
+            var targetType = targetRoot.DescendantNodes()
+                .OfType<TypeDeclarationSyntax>()
+                .FirstOrDefault(t => t.Identifier.Text.Equals(targetClassName, StringComparison.Ordinal));
+            if (targetType == null) continue;
+
+            var candidateOverloads = targetType.Members
+                .OfType<MethodDeclarationSyntax>()
+                .Where(m => m.Identifier.Text.Equals(targetMethodName, StringComparison.Ordinal))
+                .ToList();
+
+            var oldMethod = candidateOverloads.FirstOrDefault(m =>
+                                m.ParameterList.Parameters.Count == replacementMethod.ParameterList.Parameters.Count)
+                            ?? candidateOverloads.FirstOrDefault();
+
+            if (oldMethod == null || nodeMap.ContainsKey(oldMethod)) continue;
+
+            // Format indentation cleanly using NormalizeWhitespace and apply oldMethod's indentation & trivia
+            string indent = DetectMethodIndentation(oldMethod);
+            string normalizedMethodCode = replacementMethod
+                .WithoutTrivia()
+                .NormalizeWhitespace(indentation: "    ", eol: "\n")
+                .ToFullString();
+
+            string indentedCode = IndentBlock(normalizedMethodCode, indent);
+
+            // Wrap in a dummy class so Roslyn ALWAYS parses a MethodDeclarationSyntax cleanly
+            var reparsedTree = CSharpSyntaxTree.ParseText($"class __Wrap {{\n{indentedCode}\n}}");
+            var reparsedMethod = reparsedTree.GetCompilationUnitRoot()
+                .DescendantNodes()
+                .OfType<MethodDeclarationSyntax>()
+                .FirstOrDefault() ?? replacementMethod;
+
+            var finalMethod = reparsedMethod
+                .WithLeadingTrivia(oldMethod.GetLeadingTrivia())
+                .WithTrailingTrivia(oldMethod.GetTrailingTrivia());
+
+            nodeMap[oldMethod] = finalMethod;
+        }
+
+        if (nodeMap.Count == 0)
+            return existingFileCode;
+
+        var updatedRoot = targetRoot.ReplaceNodes(nodeMap.Keys, (oldNode, _) => nodeMap[oldNode]);
+        return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
+    }
+
+    private static List<MethodDeclarationSyntax> ExtractAllMethodsFromSnippet(string snippetCode)
+    {
+        if (string.IsNullOrWhiteSpace(snippetCode))
+            return new List<MethodDeclarationSyntax>();
+
+        snippetCode = snippetCode.Replace("\r\n", "\n").Replace("\r", "\n");
+
+        // 1. Try parsing directly (works when the snippet already includes a class/struct wrapper)
+        var directTree = CSharpSyntaxTree.ParseText(snippetCode);
+        var directRoot = directTree.GetCompilationUnitRoot();
+
+        bool hasTypeWrapper = directRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Any();
+        if (hasTypeWrapper)
+        {
+            return directRoot.DescendantNodes()
+                .OfType<MethodDeclarationSyntax>()
+                .ToList();
+        }
+
+        // 2. Wrap standalone methods inside a dummy class so Roslyn parses methods with modifiers & parameters cleanly
+        string wrappedInClass = $"class __DummyContainer {{\n{snippetCode}\n}}";
+        var wrappedTree = CSharpSyntaxTree.ParseText(wrappedInClass);
+        var wrappedRoot = wrappedTree.GetCompilationUnitRoot();
+
+        var dummyContainer = wrappedRoot.DescendantNodes()
+            .OfType<TypeDeclarationSyntax>()
+            .FirstOrDefault(t => t.Identifier.Text == "__DummyContainer");
+
+        if (dummyContainer != null)
+        {
+            return dummyContainer.Members
+                .OfType<MethodDeclarationSyntax>()
+                .ToList();
+        }
+
+        return new List<MethodDeclarationSyntax>();
+    }
+
+    /// <summary>
+    /// Scans all project files and returns every Class.Method() that contains a control-flow
+    /// statement matching the header in snippetCode (e.g., matching if/for/foreach/while/switch).
+    /// </summary>
+    public static List<ProjectMethodInfo> FindMatchingMethodsForBlock(AppState state, string snippetCode)
+    {
+        var results = new List<ProjectMethodInfo>();
+        if (string.IsNullOrWhiteSpace(snippetCode))
+            return results;
+
+        StatementSyntax? sourceStmt = ExtractControlStatementFromSnippet(snippetCode);
+        if (sourceStmt == null)
+            return results;
+
+        string sourceHeaderKey = GetStatementHeaderKey(sourceStmt);
+        if (string.IsNullOrEmpty(sourceHeaderKey))
+            return results;
+
+        foreach (var file in state.ProjectFiles)
+        {
+            if (string.IsNullOrWhiteSpace(file.Code)) continue;
+
+            var tree = CSharpSyntaxTree.ParseText(file.Code);
+            var root = tree.GetCompilationUnitRoot();
+
+            foreach (var typeDecl in root.DescendantNodes().OfType<TypeDeclarationSyntax>())
             {
-                if (SyntaxFactory.ParseMemberDeclaration(global.ToFullString()) is MethodDeclarationSyntax parsedMethod)
+                string className = typeDecl.Identifier.Text;
+
+                foreach (var method in typeDecl.Members.OfType<MethodDeclarationSyntax>())
                 {
-                    names.Add(parsedMethod.Identifier.Text);
+                    bool hasMatch = method.DescendantNodes()
+                        .OfType<StatementSyntax>()
+                        .Any(s => s.Kind() == sourceStmt.Kind() && GetStatementHeaderKey(s) == sourceHeaderKey);
+
+                    if (hasMatch)
+                    {
+                        results.Add(new ProjectMethodInfo
+                        {
+                            MethodName = method.Identifier.Text,
+                            ClassName = className,
+                            File = file
+                        });
+                    }
                 }
             }
         }
 
-        return names.Distinct().ToList();
+        return results;
+    }
+
+    /// <summary>
+    /// Parses a control-flow statement (if, for, foreach, while, switch, try) from snippetCode,
+    /// finds the matching statement header in existingFileCode, and replaces its body block.
+    /// </summary>
+    public static string ReplaceBlockBodyInFile(string existingFileCode, string snippetCode, string? targetMethodName = null)
+    {
+        if (string.IsNullOrWhiteSpace(existingFileCode) || string.IsNullOrWhiteSpace(snippetCode))
+            return existingFileCode;
+
+        existingFileCode = existingFileCode.Replace("\r\n", "\n").Replace("\r", "\n");
+
+        StatementSyntax? sourceStmt = ExtractControlStatementFromSnippet(snippetCode);
+        if (sourceStmt == null)
+            return existingFileCode;
+
+        string sourceHeaderKey = GetStatementHeaderKey(sourceStmt);
+        if (string.IsNullOrEmpty(sourceHeaderKey))
+            return existingFileCode;
+
+        var targetTree = CSharpSyntaxTree.ParseText(existingFileCode);
+        var targetRoot = targetTree.GetCompilationUnitRoot();
+
+        SyntaxNode searchScope = targetRoot;
+        if (!string.IsNullOrWhiteSpace(targetMethodName))
+        {
+            var methodScope = targetRoot.DescendantNodes()
+                .OfType<MethodDeclarationSyntax>()
+                .FirstOrDefault(m => m.Identifier.Text.Equals(targetMethodName, StringComparison.Ordinal));
+            if (methodScope != null)
+                searchScope = methodScope;
+        }
+
+        var matchingTargetStmt = searchScope.DescendantNodes()
+            .OfType<StatementSyntax>()
+            .FirstOrDefault(s => s.Kind() == sourceStmt.Kind() && GetStatementHeaderKey(s) == sourceHeaderKey);
+
+        if (matchingTargetStmt == null)
+            return existingFileCode;
+
+        var originalLeadingTrivia = matchingTargetStmt.GetLeadingTrivia();
+        var originalTrailingTrivia = matchingTargetStmt.GetTrailingTrivia();
+
+        string indent = DetectStatementIndentation(matchingTargetStmt);
+        string formattedNewStmtText = IndentBlock(sourceStmt.WithoutTrivia().ToFullString(), indent).TrimStart(' ', '\t');
+
+        var parsedReplacement = SyntaxFactory.ParseStatement(formattedNewStmtText)
+            .WithLeadingTrivia(originalLeadingTrivia)
+            .WithTrailingTrivia(originalTrailingTrivia);
+
+        var updatedRoot = targetRoot.ReplaceNode(matchingTargetStmt, parsedReplacement);
+        return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
     }
 
     /// <summary>
@@ -115,6 +313,8 @@ public static class CodeParser
     {
         if (string.IsNullOrWhiteSpace(snippetCode))
             return existingFileCode;
+
+        existingFileCode = existingFileCode.Replace("\r\n", "\n").Replace("\r", "\n");
 
         var targetTree = CSharpSyntaxTree.ParseText(existingFileCode);
         var targetRoot = targetTree.GetCompilationUnitRoot();
@@ -141,141 +341,29 @@ public static class CodeParser
         var updatedType = targetType.AddMembers(formattedMembers);
         var updatedRoot = targetRoot.ReplaceNode(targetType, updatedType);
 
-        return updatedRoot.ToFullString();
+        return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
     }
 
     /// <summary>
-    /// Replaces an existing method inside the target class, struct, or record with the method from the snippet.
+    /// Replaces a single existing method inside the target class, struct, or record with the method from the snippet.
     /// </summary>
     public static string ReplaceMethodInType(string existingFileCode, string targetClassName, string targetMethodName, string snippetCode)
     {
-        if (string.IsNullOrWhiteSpace(snippetCode))
-            return existingFileCode;
-
-        var targetTree = CSharpSyntaxTree.ParseText(existingFileCode);
-        var targetRoot = targetTree.GetCompilationUnitRoot();
-
-        var targetType = targetRoot.DescendantNodes()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text.Equals(targetClassName, StringComparison.Ordinal));
-
-        if (targetType == null)
-            return existingFileCode;
-
-        var oldMethod = targetType.Members
-            .OfType<MethodDeclarationSyntax>()
-            .FirstOrDefault(m => m.Identifier.Text.Equals(targetMethodName, StringComparison.Ordinal));
-
-        if (oldMethod == null)
-            return existingFileCode;
-
-        var replacementMethod = ExtractMethodFromSnippet(snippetCode, targetMethodName);
-        if (replacementMethod == null)
-            return existingFileCode;
-
-        string indent = DetectMethodIndentation(oldMethod);
-        string formattedText = IndentBlock(replacementMethod.ToFullString(), indent);
-
-        var formattedMethod = (SyntaxFactory.ParseMemberDeclaration(formattedText) as MethodDeclarationSyntax ?? replacementMethod)
-            .WithLeadingTrivia(oldMethod.GetLeadingTrivia())
-            .WithTrailingTrivia(oldMethod.GetTrailingTrivia());
-
-        var updatedRoot = targetRoot.ReplaceNode(oldMethod, formattedMethod);
-        return updatedRoot.ToFullString();
+        return ReplaceMultipleMethodsInFile(
+            existingFileCode,
+            snippetCode,
+            new[] { (targetMethodName, targetClassName, targetMethodName) }
+        );
     }
 
-    private static List<MemberDeclarationSyntax> ExtractMembersFromSnippet(string snippetCode, string preferredTypeName)
-    {
-        var snippetTree = CSharpSyntaxTree.ParseText(snippetCode);
-        var snippetRoot = snippetTree.GetCompilationUnitRoot();
-        var members = new List<MemberDeclarationSyntax>();
-
-        // If the snippet wrapped the members inside a class declaration, extract its inner members
-        var wrappedClass = snippetRoot.DescendantNodes()
-            .OfType<TypeDeclarationSyntax>()
-            .FirstOrDefault(t => t.Identifier.Text.Equals(preferredTypeName, StringComparison.Ordinal))
-            ?? snippetRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().FirstOrDefault();
-
-        if (wrappedClass != null && wrappedClass.Members.Count > 0)
-        {
-            members.AddRange(wrappedClass.Members);
-            return members;
-        }
-
-        // Otherwise extract raw top-level members/methods
-        foreach (var member in snippetRoot.Members)
-        {
-            if (member is GlobalStatementSyntax)
-            {
-                var parsedMember = SyntaxFactory.ParseMemberDeclaration(member.ToFullString());
-                if (parsedMember != null)
-                    members.Add(parsedMember);
-            }
-            else
-            {
-                members.Add(member);
-            }
-        }
-
-        return members;
-    }
-
-    private static MethodDeclarationSyntax? ExtractMethodFromSnippet(string snippetCode, string preferredMethodName)
-    {
-        var snippetTree = CSharpSyntaxTree.ParseText(snippetCode);
-        var snippetRoot = snippetTree.GetCompilationUnitRoot();
-
-        var method = snippetRoot.DescendantNodes()
-            .OfType<MethodDeclarationSyntax>()
-            .FirstOrDefault(m => m.Identifier.Text.Equals(preferredMethodName, StringComparison.Ordinal))
-            ?? snippetRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().FirstOrDefault();
-
-        if (method != null)
-            return method;
-
-        foreach (var global in snippetRoot.Members.OfType<GlobalStatementSyntax>())
-        {
-            if (SyntaxFactory.ParseMemberDeclaration(global.ToFullString()) is MethodDeclarationSyntax parsed)
-                return parsed;
-        }
-
-        return null;
-    }
-
-    private static string DetectMemberIndentation(TypeDeclarationSyntax typeDecl)
-    {
-        var firstMember = typeDecl.Members.FirstOrDefault();
-        if (firstMember != null)
-        {
-            var leadingWs = firstMember.GetLeadingTrivia()
-                .LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
-            if (!string.IsNullOrEmpty(leadingWs.ToString()))
-                return leadingWs.ToString();
-        }
-        return "    ";
-    }
-
-    private static string DetectMethodIndentation(MethodDeclarationSyntax method)
-    {
-        var leadingWs = method.GetLeadingTrivia()
-            .LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
-        return !string.IsNullOrEmpty(leadingWs.ToString()) ? leadingWs.ToString() : "    ";
-    }
-
-    private static string IndentBlock(string code, string indent)
-    {
-        string trimmed = code.Trim('\r', '\n');
-        var lines = trimmed.Split('\n')
-            .Select(line => string.IsNullOrWhiteSpace(line) ? "" : indent + line.TrimStart('\r'));
-        return string.Join("\n", lines);
-    }
-
+    /// <summary>
+    /// Adds non-duplicate using directives to the top of the file.
+    /// </summary>
     public static string AddUsingsToFile(string existingFileCode, string snippetCode)
     {
         if (string.IsNullOrWhiteSpace(snippetCode))
             return existingFileCode;
 
-        // Normalize existing line endings to \n so Raylib never sees stray \r characters
         existingFileCode = existingFileCode.Replace("\r\n", "\n").Replace("\r", "\n");
 
         var targetTree = CSharpSyntaxTree.ParseText(existingFileCode);
@@ -306,7 +394,6 @@ public static class CodeParser
             }
         }
 
-        // Fallback: if bare namespace lines like "System.IO" were pasted without "using"
         if (newDirectives.Count == 0)
         {
             foreach (string rawLine in snippetCode.Split('\n'))
@@ -328,7 +415,6 @@ public static class CodeParser
         if (newDirectives.Count == 0)
             return existingFileCode;
 
-        // Add a blank line before the first class/namespace if the file had no usings previously
         if (targetRoot.Usings.Count == 0 && targetRoot.Members.Count > 0)
         {
             newDirectives[^1] = newDirectives[^1].WithTrailingTrivia(
@@ -341,6 +427,9 @@ public static class CodeParser
         return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
     }
 
+    /// <summary>
+    /// Adds non-duplicate [Attribute] declarations onto the specified target type.
+    /// </summary>
     public static string AddAttributesToType(string existingFileCode, string targetTypeName, string snippetCode)
     {
         if (string.IsNullOrWhiteSpace(snippetCode))
@@ -358,7 +447,6 @@ public static class CodeParser
         if (targetType == null)
             return existingFileCode;
 
-        // Collect existing attribute names on the target class to prevent duplicates
         var existingAttrNames = new HashSet<string>(
             targetType.AttributeLists
                 .SelectMany(list => list.Attributes)
@@ -366,7 +454,6 @@ public static class CodeParser
             StringComparer.Ordinal
         );
 
-        // Parse attribute lists from the snippet (wraps in a dummy class so Roslyn parses [Attr] cleanly)
         string wrappedSnippet = $"{snippetCode}\nclass __Dummy {{ }}";
         var snippetTree = CSharpSyntaxTree.ParseText(wrappedSnippet);
         var snippetRoot = snippetTree.GetCompilationUnitRoot();
@@ -378,7 +465,6 @@ public static class CodeParser
             .SelectMany(list => list.Attributes)
             .ToList() ?? new List<AttributeSyntax>();
 
-        // Fallback: if user typed bare identifier(s) without brackets like "Main"
         if (parsedAttributes.Count == 0)
         {
             foreach (string rawLine in snippetCode.Split('\n'))
@@ -386,12 +472,10 @@ public static class CodeParser
                 string cleaned = rawLine.Trim().Trim('[', ']').Trim();
                 if (string.IsNullOrWhiteSpace(cleaned)) continue;
 
-                var fallbackAttr = SyntaxFactory.Attribute(SyntaxFactory.ParseName(cleaned));
-                parsedAttributes.Add(fallbackAttr);
+                parsedAttributes.Add(SyntaxFactory.Attribute(SyntaxFactory.ParseName(cleaned)));
             }
         }
 
-        // Detect indentation of the target class declaration
         string indent = "";
         var leadingWs = targetType.GetLeadingTrivia().LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
         if (!string.IsNullOrEmpty(leadingWs.ToString()))
@@ -414,17 +498,68 @@ public static class CodeParser
         if (newAttributeLists.Count == 0)
             return existingFileCode;
 
-        // Move any leading comments/blank lines above the class onto the first new attribute list
         var originalLeadingTrivia = targetType.GetLeadingTrivia();
         newAttributeLists[0] = newAttributeLists[0].WithLeadingTrivia(originalLeadingTrivia);
 
-        // Ensure the class declaration itself starts cleanly with its indentation on the line after the attribute
         var updatedTargetType = targetType
             .WithLeadingTrivia(SyntaxFactory.Whitespace(indent))
             .AddAttributeLists(newAttributeLists.ToArray());
 
         var updatedRoot = targetRoot.ReplaceNode(targetType, updatedTargetType);
         return updatedRoot.ToFullString().Replace("\r\n", "\n").Replace("\r", "\n");
+    }
+
+    private static StatementSyntax? ExtractControlStatementFromSnippet(string snippetCode)
+    {
+        snippetCode = snippetCode.Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+
+        string wrappedAsStatements = $"class __DummyClass {{\nvoid __DummyMethod() {{\n{snippetCode}\n}}\n}}";
+        var stmtTree = CSharpSyntaxTree.ParseText(wrappedAsStatements);
+        var stmtRoot = stmtTree.GetCompilationUnitRoot();
+
+        var foundInDummy = stmtRoot.DescendantNodes()
+            .OfType<StatementSyntax>()
+            .FirstOrDefault(s => !string.IsNullOrEmpty(GetStatementHeaderKey(s)));
+
+        if (foundInDummy != null)
+            return foundInDummy;
+
+        var fullTree = CSharpSyntaxTree.ParseText(snippetCode);
+        var fullRoot = fullTree.GetCompilationUnitRoot();
+
+        return fullRoot.DescendantNodes()
+            .OfType<StatementSyntax>()
+            .FirstOrDefault(s => !string.IsNullOrEmpty(GetStatementHeaderKey(s)));
+    }
+
+    private static string GetStatementHeaderKey(StatementSyntax stmt)
+    {
+        return stmt switch
+        {
+            IfStatementSyntax ifStmt => $"if({NormalizeCondition(ifStmt.Condition)})",
+            WhileStatementSyntax whileStmt => $"while({NormalizeCondition(whileStmt.Condition)})",
+            ForStatementSyntax forStmt => $"for({NormalizeTrivia(forStmt.Declaration?.ToString() ?? "")};{NormalizeTrivia(forStmt.Condition?.ToString() ?? "")};{NormalizeTrivia(string.Join(",", forStmt.Incrementors))})",
+            ForEachStatementSyntax foreachStmt => $"foreach({NormalizeTrivia(foreachStmt.Type.ToString())} {foreachStmt.Identifier.Text} in {NormalizeTrivia(foreachStmt.Expression.ToString())})",
+            SwitchStatementSyntax switchStmt => $"switch({NormalizeCondition(switchStmt.Expression)})",
+            TryStatementSyntax => "try",
+            _ => ""
+        };
+    }
+
+    private static string NormalizeCondition(ExpressionSyntax expr)
+    {
+        while (expr is ParenthesizedExpressionSyntax paren)
+        {
+            expr = paren.Expression;
+        }
+
+        string withoutTrivia = expr.WithoutTrivia().ToFullString();
+        return NormalizeTrivia(withoutTrivia);
+    }
+
+    private static string NormalizeTrivia(string text)
+    {
+        return string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
     }
 
     private static string NormalizeAttributeName(string name)
@@ -435,4 +570,72 @@ public static class CodeParser
             : trimmed;
     }
 
+    private static List<MemberDeclarationSyntax> ExtractMembersFromSnippet(string snippetCode, string preferredTypeName)
+    {
+        var snippetTree = CSharpSyntaxTree.ParseText(snippetCode);
+        var snippetRoot = snippetTree.GetCompilationUnitRoot();
+        var members = new List<MemberDeclarationSyntax>();
+
+        var wrappedClass = snippetRoot.DescendantNodes()
+            .OfType<TypeDeclarationSyntax>()
+            .FirstOrDefault(t => t.Identifier.Text.Equals(preferredTypeName, StringComparison.Ordinal))
+            ?? snippetRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().FirstOrDefault();
+
+        if (wrappedClass != null && wrappedClass.Members.Count > 0)
+        {
+            members.AddRange(wrappedClass.Members);
+            return members;
+        }
+
+        foreach (var member in snippetRoot.Members)
+        {
+            if (member is GlobalStatementSyntax)
+            {
+                var parsedMember = SyntaxFactory.ParseMemberDeclaration(member.ToFullString());
+                if (parsedMember != null)
+                    members.Add(parsedMember);
+            }
+            else
+            {
+                members.Add(member);
+            }
+        }
+
+        return members;
+    }
+
+    private static string DetectMemberIndentation(TypeDeclarationSyntax typeDecl)
+    {
+        var firstMember = typeDecl.Members.FirstOrDefault();
+        if (firstMember != null)
+        {
+            var leadingWs = firstMember.GetLeadingTrivia()
+                .LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
+            if (!string.IsNullOrEmpty(leadingWs.ToString()))
+                return leadingWs.ToString();
+        }
+        return "    ";
+    }
+
+    private static string DetectMethodIndentation(MethodDeclarationSyntax method)
+    {
+        var leadingWs = method.GetLeadingTrivia()
+            .LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
+        return !string.IsNullOrEmpty(leadingWs.ToString()) ? leadingWs.ToString() : "    ";
+    }
+
+    private static string DetectStatementIndentation(StatementSyntax stmt)
+    {
+        var leadingWs = stmt.GetLeadingTrivia()
+            .LastOrDefault(tr => tr.IsKind(SyntaxKind.WhitespaceTrivia));
+        return !string.IsNullOrEmpty(leadingWs.ToString()) ? leadingWs.ToString() : "        ";
+    }
+
+    private static string IndentBlock(string code, string indent)
+    {
+        string trimmed = code.Trim('\r', '\n');
+        var lines = trimmed.Split('\n')
+            .Select(line => string.IsNullOrWhiteSpace(line) ? "" : indent + line.TrimStart('\r'));
+        return string.Join("\n", lines);
+    }
 }

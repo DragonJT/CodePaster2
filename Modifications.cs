@@ -9,6 +9,7 @@ public class NewFileModification : IModification
     public int Order => 1;
     public bool ShowFolderSelector => true;
     public string TargetPlaceholder => "Select File v";
+    public bool ShowPrimaryTarget => true;
 
     public List<string> GetTargetOptions(AppState state, string snippetCode)
     {
@@ -50,6 +51,7 @@ public class ReplaceFileModification : IModification
     public int Order => 2;
     public bool ShowFolderSelector => false;
     public string TargetPlaceholder => "Select File v";
+    public bool ShowPrimaryTarget => true;
 
     public List<string> GetTargetOptions(AppState state, string snippetCode)
     {
@@ -111,6 +113,7 @@ public class InsertMethodModification : IModification
     public int Order => 3;
     public bool ShowFolderSelector => false;
     public string TargetPlaceholder => "Select Class v";
+    public bool ShowPrimaryTarget => true;
 
     private static List<(string ClassName, InMemoryProjectFile File, string Label)> GetClasses(AppState state)
     {
@@ -189,144 +192,123 @@ public class InsertMethodModification : IModification
     }
 }
 
-// 4. REPLACE METHOD
-public class ReplaceMethodModification : IModification
+// 4. REPLACE METHODS (supports replacing 1 or multiple methods across project classes)
+public class ReplaceMethodsModification : IModification
 {
-    public string DisplayName => "Replace Method";
+    public string DisplayName => "Replace Methods";
     public int Order => 4;
     public bool ShowFolderSelector => false;
+    public bool ShowPrimaryTarget => false;
     public string TargetPlaceholder => "Select Method v";
 
-    public List<string> GetTargetOptions(AppState state, string snippetCode)
-    {
-        var methods = CodeParser.GetAllProjectMethods(state);
-        if (methods.Count == 0)
-            return new List<string> { "(No methods in project)" };
-
-        return methods.Select(m => m.DisplayLabel).ToList();
-    }
+    public List<string> GetTargetOptions(AppState state, string snippetCode) => new();
 
     public bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel)
     {
-        if (string.IsNullOrEmpty(context.MethodName))
-        {
-            var projectMethods = CodeParser.GetAllProjectMethods(state);
-            foreach (string snippetMethod in CodeParser.GetMethodNamesFromSnippet(snippetCode))
-            {
-                var match = projectMethods.FirstOrDefault(m =>
-                    m.MethodName.Equals(snippetMethod, StringComparison.OrdinalIgnoreCase));
-
-                if (match != null)
-                {
-                    context.Folder = match.File.Folder;
-                    context.FileName = match.File.FileName;
-                    context.ClassName = match.ClassName;
-                    context.MethodName = match.MethodName;
-                    displayLabel = $"{match.DisplayLabel} v";
-                    return true;
-                }
-            }
-        }
         displayLabel = "";
         return false;
     }
 
     public void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel)
     {
-        var match = CodeParser.GetAllProjectMethods(state).FirstOrDefault(m =>
-            m.DisplayLabel.Equals(selectedOption, StringComparison.OrdinalIgnoreCase));
+        displayLabel = "";
+    }
 
-        if (match != null)
+    public List<SecondaryTargetSpec> GetSecondaryTargets(AppState state, ModificationContext context)
+    {
+        var specs = new List<SecondaryTargetSpec>();
+        var snippetMethods = CodeParser.GetMethodNamesFromSnippet(context.Code);
+        var projectMethods = CodeParser.GetAllProjectMethods(state);
+
+        List<string> options = projectMethods.Count == 0
+            ? new List<string> { "(No methods in project)" }
+            : projectMethods.Select(m => m.DisplayLabel).ToList();
+
+        // Remove keys for methods no longer present in the snippet
+        var staleKeys = context.MethodMappings.Keys
+            .Where(k => !snippetMethods.Contains(k, StringComparer.Ordinal))
+            .ToList();
+        foreach (string key in staleKeys)
+            context.MethodMappings.Remove(key);
+
+        foreach (string methodName in snippetMethods)
         {
-            context.Folder = match.File.Folder;
-            context.FileName = match.File.FileName;
-            context.ClassName = match.ClassName;
-            context.MethodName = match.MethodName;
-            displayLabel = $"{match.DisplayLabel} v";
-            return;
+            context.MethodMappings.TryGetValue(methodName, out string? mappedLabel);
+
+            // Auto-match by method name if nothing valid is selected yet
+            if (string.IsNullOrWhiteSpace(mappedLabel) || !options.Contains(mappedLabel))
+            {
+                var autoMatch = projectMethods.FirstOrDefault(pm =>
+                    pm.MethodName.Equals(methodName, StringComparison.OrdinalIgnoreCase));
+
+                mappedLabel = autoMatch != null ? autoMatch.DisplayLabel : "";
+                context.MethodMappings[methodName] = mappedLabel;
+            }
+
+            string buttonLabel = string.IsNullOrEmpty(mappedLabel)
+                ? $"{methodName} -> Select v"
+                : $"{mappedLabel} v";
+
+            specs.Add(new SecondaryTargetSpec
+            {
+                Key = methodName,
+                CurrentLabel = buttonLabel,
+                Options = options
+            });
         }
-        displayLabel = TargetPlaceholder;
+
+        return specs;
+    }
+
+    public void OnSecondaryTargetSelected(AppState state, string key, string selectedOption, ModificationContext context)
+    {
+        if (selectedOption.StartsWith("(")) return;
+        context.MethodMappings[key] = selectedOption;
     }
 
     public bool Apply(AppState state, ModificationContext context)
     {
-        if (string.IsNullOrWhiteSpace(context.FileName) ||
-            string.IsNullOrWhiteSpace(context.ClassName) ||
-            string.IsNullOrWhiteSpace(context.MethodName))
+        // Ensure MethodMappings is populated even if Apply is called directly
+        if (context.MethodMappings.Count == 0)
+        {
+            GetSecondaryTargets(state, context);
+        }
+
+        var projectMethods = CodeParser.GetAllProjectMethods(state);
+        if (projectMethods.Count == 0 || context.MethodMappings.Count == 0)
             return false;
 
-        var existingFile = state.ProjectFiles.FirstOrDefault(f =>
-            f.Folder == context.Folder && f.FileName == context.FileName);
+        var replacementsByFile = new Dictionary<InMemoryProjectFile, List<(string SnippetMethod, string TargetClass, string TargetMethod)>>();
 
-        if (existingFile == null) return false;
-
-        existingFile.Code = CodeParser.ReplaceMethodInType(
-            existingFile.Code,
-            context.ClassName,
-            context.MethodName,
-            context.Code
-        );
-        return true;
-    }
-}
-
-// 5. ADD USING
-public class AddUsingModification : IModification
-{
-    public string DisplayName => "Add Using";
-    public int Order => 5;
-    public bool ShowFolderSelector => false;
-    public string TargetPlaceholder => "Select File v";
-
-    public List<string> GetTargetOptions(AppState state, string snippetCode)
-    {
-        if (state.ProjectFiles.Count == 0)
-            return new List<string> { "(No project files)" };
-
-        return state.ProjectFiles.Select(f => f.FullPath).ToList();
-    }
-
-    public bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel)
-    {
-        // Auto-select if there is only 1 file in the project and nothing is chosen yet
-        if (string.IsNullOrEmpty(context.FileName) && state.ProjectFiles.Count == 1)
+        foreach (var kvp in context.MethodMappings)
         {
-            var onlyFile = state.ProjectFiles[0];
-            context.Folder = onlyFile.Folder;
-            context.FileName = onlyFile.FileName;
-            displayLabel = $"{onlyFile.FullPath} v";
-            return true;
+            string snippetMethodName = kvp.Key;
+            string selectedTargetLabel = kvp.Value;
+
+            if (string.IsNullOrWhiteSpace(selectedTargetLabel)) continue;
+
+            var targetInfo = projectMethods.FirstOrDefault(pm =>
+                pm.DisplayLabel.Equals(selectedTargetLabel, StringComparison.OrdinalIgnoreCase));
+
+            if (targetInfo == null) continue;
+
+            if (!replacementsByFile.TryGetValue(targetInfo.File, out var list))
+            {
+                list = new List<(string, string, string)>();
+                replacementsByFile[targetInfo.File] = list;
+            }
+
+            list.Add((snippetMethodName, targetInfo.ClassName, targetInfo.MethodName));
         }
 
-        displayLabel = "";
-        return false;
-    }
+        if (replacementsByFile.Count == 0)
+            return false;
 
-    public void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel)
-    {
-        var match = state.ProjectFiles.FirstOrDefault(f =>
-            f.FullPath.Equals(selectedOption, StringComparison.OrdinalIgnoreCase));
-
-        if (match != null)
+        foreach (var (file, replacements) in replacementsByFile)
         {
-            context.Folder = match.Folder;
-            context.FileName = match.FileName;
-            displayLabel = $"{match.FullPath} v";
-            return;
+            file.Code = CodeParser.ReplaceMultipleMethodsInFile(file.Code, context.Code, replacements);
         }
-        displayLabel = TargetPlaceholder;
-    }
 
-    public bool Apply(AppState state, ModificationContext context)
-    {
-        if (string.IsNullOrWhiteSpace(context.FileName)) return false;
-
-        var existingFile = state.ProjectFiles.FirstOrDefault(f =>
-            f.Folder == context.Folder && f.FileName == context.FileName);
-
-        if (existingFile == null) return false;
-
-        existingFile.Code = CodeParser.AddUsingsToFile(existingFile.Code, context.Code);
         return true;
     }
 }
@@ -338,6 +320,7 @@ public class AddAttributeModification : IModification
     public int Order => 6;
     public bool ShowFolderSelector => false;
     public string TargetPlaceholder => "Select Class v";
+    public bool ShowPrimaryTarget => true;
 
     private static List<(string ClassName, InMemoryProjectFile File, string Label)> GetClasses(AppState state)
     {
@@ -409,6 +392,104 @@ public class AddAttributeModification : IModification
         if (existingFile == null) return false;
 
         existingFile.Code = CodeParser.AddAttributesToType(existingFile.Code, context.ClassName, context.Code);
+        return true;
+    }
+}
+
+// 7. REPLACE BODY (displays matching Class.Method() targets and replaces the matching block body)
+public class ReplaceBodyModification : IModification
+{
+    public string DisplayName => "Replace Body";
+    public int Order => 7;
+    public bool ShowFolderSelector => false;
+    public string TargetPlaceholder => "Select Method v";
+    public bool ShowPrimaryTarget => true;
+
+    public List<string> GetTargetOptions(AppState state, string snippetCode)
+    {
+        if (state.ProjectFiles.Count == 0)
+            return new List<string> { "(No project files)" };
+
+        var matches = CodeParser.FindMatchingMethodsForBlock(state, snippetCode);
+        if (matches.Count == 0)
+            return new List<string> { "(No matching blocks found)" };
+
+        return matches.Select(m => m.DisplayLabel).ToList();
+    }
+
+    public bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel)
+    {
+        var matches = CodeParser.FindMatchingMethodsForBlock(state, snippetCode);
+
+        // Keep existing selection valid if it still matches
+        if (!string.IsNullOrEmpty(context.MethodName))
+        {
+            var stillValid = matches.FirstOrDefault(m =>
+                m.File.Folder == context.Folder &&
+                m.File.FileName == context.FileName &&
+                m.ClassName == context.ClassName &&
+                m.MethodName == context.MethodName);
+
+            if (stillValid != null)
+            {
+                displayLabel = $"{stillValid.DisplayLabel} v";
+                return true;
+            }
+        }
+
+        // Auto-select when there is an unambiguous single match across the entire project
+        if (matches.Count == 1)
+        {
+            var single = matches[0];
+            context.Folder = single.File.Folder;
+            context.FileName = single.File.FileName;
+            context.ClassName = single.ClassName;
+            context.MethodName = single.MethodName;
+            displayLabel = $"{single.DisplayLabel} v";
+            return true;
+        }
+
+        // Reset if multiple matches exist (so the user picks the right Class.Method) or 0 matches exist
+        context.FileName = "";
+        context.ClassName = "";
+        context.MethodName = "";
+        displayLabel = TargetPlaceholder;
+        return true;
+    }
+
+    public void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel)
+    {
+        var match = CodeParser.FindMatchingMethodsForBlock(state, context.Code)
+            .FirstOrDefault(m => m.DisplayLabel.Equals(selectedOption, StringComparison.OrdinalIgnoreCase));
+
+        if (match != null)
+        {
+            context.Folder = match.File.Folder;
+            context.FileName = match.File.FileName;
+            context.ClassName = match.ClassName;
+            context.MethodName = match.MethodName;
+            displayLabel = $"{match.DisplayLabel} v";
+            return;
+        }
+
+        displayLabel = TargetPlaceholder;
+    }
+
+    public bool Apply(AppState state, ModificationContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.FileName) || string.IsNullOrWhiteSpace(context.MethodName))
+            return false;
+
+        var existingFile = state.ProjectFiles.FirstOrDefault(f =>
+            f.Folder == context.Folder && f.FileName == context.FileName);
+
+        if (existingFile == null) return false;
+
+        existingFile.Code = CodeParser.ReplaceBlockBodyInFile(
+            existingFile.Code,
+            context.Code,
+            context.MethodName
+        );
         return true;
     }
 }

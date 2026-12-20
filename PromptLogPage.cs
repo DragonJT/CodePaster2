@@ -40,9 +40,11 @@ public class PromptLogPage : Page
         public DropdownMenu TypeDropdown { get; }
         public DropdownMenu FolderDropdown { get; }
         public DropdownMenu TargetDropdown { get; }
+        public List<DropdownMenu> SecondaryDropdowns { get; } = new();
         public CodeEditor Editor { get; }
         public Button RemoveButton { get; }
 
+        private readonly Dictionary<string, DropdownMenu> _secondaryDropdownMap = new();
         private string _lastScannedCode = "";
         private string _lastProjectFingerprint = "";
 
@@ -51,7 +53,7 @@ public class PromptLogPage : Page
             Modification = modification;
             Context = existingContext ?? new ModificationContext();
 
-            // 1. Action Type Dropdown (built dynamically from discovered IModification classes)
+            // 1. Action Type Dropdown (built from discovered IModification classes)
             TypeDropdown = new DropdownMenu(
                 bounds: new Rectangle(),
                 buttonText: $"{Modification.DisplayName} v",
@@ -67,11 +69,15 @@ public class PromptLogPage : Page
                 TypeDropdown.TriggerButton.Text = $"{Modification.DisplayName} v";
                 TargetDropdown.IsOpen = false;
                 FolderDropdown.IsOpen = false;
+                foreach (var sd in SecondaryDropdowns) sd.IsOpen = false;
 
-                // Reset target selection on strategy change
+                // Reset target selection when strategy changes
                 Context.FileName = "";
                 Context.ClassName = "";
                 Context.MethodName = "";
+                Context.MethodMappings.Clear();
+                _secondaryDropdownMap.Clear();
+                SecondaryDropdowns.Clear();
                 TargetDropdown.TriggerButton.Text = Modification.TargetPlaceholder;
 
                 RefreshOptions(state, force: true);
@@ -99,7 +105,7 @@ public class PromptLogPage : Page
                 FolderDropdown.TriggerButton.Text = $"{chosenFolder} v";
             };
 
-            // 3. Target Dropdown (delegated to active IModification)
+            // 3. Primary Target Dropdown
             TargetDropdown = new DropdownMenu(
                 bounds: new Rectangle(),
                 buttonText: Modification.TargetPlaceholder,
@@ -145,12 +151,47 @@ public class PromptLogPage : Page
             _lastScannedCode = Editor.Text;
             _lastProjectFingerprint = projectFingerprint;
 
-            TargetDropdown.Options.Clear();
-            TargetDropdown.Options.AddRange(Modification.GetTargetOptions(state, Editor.Text));
-
-            if (Modification.TryAutoSelectTarget(state, Editor.Text, Context, out string autoLabel))
+            if (Modification.ShowPrimaryTarget)
             {
-                TargetDropdown.TriggerButton.Text = autoLabel;
+                TargetDropdown.Options.Clear();
+                TargetDropdown.Options.AddRange(Modification.GetTargetOptions(state, Editor.Text));
+
+                if (Modification.TryAutoSelectTarget(state, Editor.Text, Context, out string autoLabel))
+                {
+                    TargetDropdown.TriggerButton.Text = autoLabel;
+                }
+            }
+
+            // Sync secondary dropdowns (e.g., per-method target selectors in Replace Methods)
+            var specs = Modification.GetSecondaryTargets(state, Context);
+            SecondaryDropdowns.Clear();
+
+            foreach (var spec in specs)
+            {
+                if (!_secondaryDropdownMap.TryGetValue(spec.Key, out var dropdown))
+                {
+                    string capturedKey = spec.Key;
+                    dropdown = new DropdownMenu(new Rectangle(), spec.CurrentLabel, spec.Options);
+                    dropdown.TriggerButton.NormalColor = Theme.ControlBg;
+                    dropdown.TriggerButton.HoverColor = Theme.ControlHover;
+                    dropdown.TriggerButton.TextColor = Theme.TextPrimary;
+
+                    dropdown.OnOptionSelected += selected =>
+                    {
+                        Modification.OnSecondaryTargetSelected(state, capturedKey, selected, Context);
+                        RefreshOptions(state, force: true);
+                    };
+
+                    _secondaryDropdownMap[spec.Key] = dropdown;
+                }
+                else
+                {
+                    dropdown.TriggerButton.Text = spec.CurrentLabel;
+                    dropdown.Options.Clear();
+                    dropdown.Options.AddRange(spec.Options);
+                }
+
+                SecondaryDropdowns.Add(dropdown);
             }
         }
     }
@@ -159,8 +200,8 @@ public class PromptLogPage : Page
     private readonly TextEditor _promptEditor;
     private readonly List<CodeBlockItem> _codeBlocks = new();
     private readonly DropdownMenu _addBlockDropdown;
-    private readonly Button _addToProjectBtn;
     private readonly Button _cancelBtn;
+    private readonly Button _addToProjectBtn;
 
     private string _statusBanner = "";
     private float _statusTimer = 0f;
@@ -168,10 +209,11 @@ public class PromptLogPage : Page
     private float _pageScrollY = 0f;
     private float _totalContentHeight = 0f;
 
-    private const float PromptBoxHeight = 160f;
+    private float PromptLogBoxHeight => Theme.RowHeight + 12f;
     private const float CodeBoxHeight = 250f;
     private const float SectionGap = 24f;
     private const float ControlGap = 8f;
+    private const float HeaderBottomGap = 14f;
     private const float HorizontalBtnPadding = 28f;
     private const int PageScrollbarWidth = 10;
 
@@ -198,13 +240,6 @@ public class PromptLogPage : Page
             AddCodeBlock(CreateModificationByName(selectedName), focusNew: true);
         };
 
-        _addToProjectBtn = new Button(new Rectangle(), "Add to Project")
-        {
-            NormalColor = new Color(36, 98, 58, 255),
-            HoverColor = new Color(46, 128, 75, 255)
-        };
-        _addToProjectBtn.OnClick += CommitBlocksToProject;
-
         _cancelBtn = new Button(new Rectangle(), "Cancel")
         {
             NormalColor = Theme.ControlBg,
@@ -212,7 +247,6 @@ public class PromptLogPage : Page
         };
         _cancelBtn.OnClick += () =>
         {
-            // Discard draft and return to ProjectViewPage
             _promptEditor.Text = "";
             _state.CurrentPrompt = "";
             _codeBlocks.Clear();
@@ -222,6 +256,13 @@ public class PromptLogPage : Page
 
             Manager.SwitchTo<ProjectViewPage>();
         };
+
+        _addToProjectBtn = new Button(new Rectangle(), "Add to Project")
+        {
+            NormalColor = new Color(36, 98, 58, 255),
+            HoverColor = new Color(46, 128, 75, 255)
+        };
+        _addToProjectBtn.OnClick += CommitBlocksToProject;
     }
 
     public override void OnEnter()
@@ -297,7 +338,8 @@ public class PromptLogPage : Page
                         FileName = block.Context.FileName,
                         ClassName = block.Context.ClassName,
                         MethodName = block.Context.MethodName,
-                        Code = block.Context.Code
+                        Code = block.Context.Code,
+                        MethodMappings = new Dictionary<string, string>(block.Context.MethodMappings)
                     }
                 });
             }
@@ -305,7 +347,6 @@ public class PromptLogPage : Page
 
         if (appliedCount > 0)
         {
-            // Record the prompt + modification blocks
             _state.PromptLogs.Add(new PromptLogEntry
             {
                 TimestampUtc = DateTime.UtcNow,
@@ -313,10 +354,9 @@ public class PromptLogPage : Page
                 Blocks = committedBlocks
             });
 
-            // Automatically save to "{ProjectName}.json"
+            // Auto-save to "{ProjectName}.json"
             _state.SavePromptLogsToFile(_state.ProjectName);
 
-            // Clear draft and return to ProjectViewPage
             _promptEditor.Text = "";
             _state.CurrentPrompt = "";
             _codeBlocks.Clear();
@@ -331,7 +371,6 @@ public class PromptLogPage : Page
             ShowStatus("Select a valid target for your code blocks!");
         }
     }
-
 
     private void ShowStatus(string message)
     {
@@ -351,12 +390,69 @@ public class PromptLogPage : Page
     private bool IsAnyDropdownOpen()
     {
         return _addBlockDropdown.IsOpen ||
-               _codeBlocks.Any(b => b.TypeDropdown.IsOpen || b.TargetDropdown.IsOpen || b.FolderDropdown.IsOpen);
+               _codeBlocks.Any(b =>
+                   b.TypeDropdown.IsOpen ||
+                   b.TargetDropdown.IsOpen ||
+                   b.FolderDropdown.IsOpen ||
+                   b.SecondaryDropdowns.Any(sd => sd.IsOpen));
     }
 
     private static float MeasureButtonWidth(string text)
     {
         return Raylib.MeasureText(text, Theme.FontSize) + HorizontalBtnPadding;
+    }
+
+    /// <summary>
+    /// Lays out a block's toolbar dropdowns, wrapping onto extra rows if there are multiple method dropdowns.
+    /// Returns the bottom Y coordinate right after the toolbar rows.
+    /// </summary>
+    private float LayoutBlockToolbar(CodeBlockItem block, float startX, float startY, float contentWidth, float btnHeight)
+    {
+        float removeBtnWidth = MeasureButtonWidth(block.RemoveButton.Text);
+        block.RemoveButton.Bounds = new Rectangle(startX + contentWidth - removeBtnWidth, startY, removeBtnWidth, btnHeight);
+
+        // Reserve space on row 1 so dropdowns never overlap the Remove button
+        float firstRowRightLimit = block.RemoveButton.Bounds.X - ControlGap;
+        float fullRowRightLimit = startX + contentWidth;
+
+        float cursorX = startX;
+        float cursorY = startY;
+        int rowIndex = 0;
+
+        void PlaceDropdown(DropdownMenu dropdown)
+        {
+            float w = MeasureButtonWidth(dropdown.TriggerButton.Text);
+            float limit = (rowIndex == 0) ? firstRowRightLimit : fullRowRightLimit;
+
+            if (cursorX > startX && cursorX + w > limit)
+            {
+                rowIndex++;
+                cursorX = startX;
+                cursorY += btnHeight + ControlGap;
+            }
+
+            dropdown.TriggerButton.Bounds = new Rectangle(cursorX, cursorY, w, btnHeight);
+            cursorX += w + ControlGap;
+        }
+
+        PlaceDropdown(block.TypeDropdown);
+
+        if (block.Modification.ShowFolderSelector && _state.ProjectFolders.Count > 1)
+        {
+            PlaceDropdown(block.FolderDropdown);
+        }
+
+        if (block.Modification.ShowPrimaryTarget)
+        {
+            PlaceDropdown(block.TargetDropdown);
+        }
+
+        foreach (var secondary in block.SecondaryDropdowns)
+        {
+            PlaceDropdown(secondary);
+        }
+
+        return cursorY + btnHeight;
     }
 
     public override void Update(Rectangle bounds)
@@ -368,17 +464,44 @@ public class PromptLogPage : Page
         }
 
         Vector2 mousePos = Raylib.GetMousePosition();
-        bool isPageHovered = Raylib.CheckCollisionPointRec(mousePos, bounds);
         float btnHeight = Theme.RowHeight;
+        float promptLogH = PromptLogBoxHeight;
 
-        _totalContentHeight =
-            (PromptBoxHeight + SectionGap) +
-            _codeBlocks.Count * (btnHeight + ControlGap + CodeBoxHeight + SectionGap) +
-            btnHeight + 8f;
+        // 1. Fixed Top Action Bar (shares single line with centered ProjectName header)
+        float cancelWidth = MeasureButtonWidth(_cancelBtn.Text);
+        _cancelBtn.Bounds = new Rectangle(bounds.X, bounds.Y, cancelWidth, btnHeight);
 
-        float maxScroll = Math.Max(0f, _totalContentHeight - bounds.Height);
+        float addToProjWidth = MeasureButtonWidth(_addToProjectBtn.Text);
+        _addToProjectBtn.Bounds = new Rectangle(bounds.X + bounds.Width - addToProjWidth, bounds.Y, addToProjWidth, btnHeight);
 
-        if (isPageHovered && !IsAnyDropdownOpen())
+        if (!IsAnyDropdownOpen())
+        {
+            _cancelBtn.Update();
+            _addToProjectBtn.Update();
+        }
+
+        // 2. Scrollable Viewport strictly below the header bar
+        float scrollAreaY = bounds.Y + btnHeight + HeaderBottomGap;
+        float scrollAreaH = Math.Max(100f, bounds.Height - btnHeight - HeaderBottomGap);
+        Rectangle scrollBounds = new Rectangle(bounds.X, scrollAreaY, bounds.Width, scrollAreaH);
+
+        bool isScrollAreaHovered = Raylib.CheckCollisionPointRec(mousePos, scrollBounds);
+        float contentWidth = scrollBounds.Width - PageScrollbarWidth - 8f;
+
+        // First pass: refresh options & calculate exact wrapped toolbar heights for scroll clamping
+        float measuredHeight = promptLogH + SectionGap;
+        foreach (var block in _codeBlocks)
+        {
+            block.RefreshOptions(_state);
+            float toolbarBottom = LayoutBlockToolbar(block, scrollBounds.X, 0f, contentWidth, btnHeight);
+            measuredHeight += toolbarBottom + ControlGap + CodeBoxHeight + SectionGap;
+        }
+        measuredHeight += btnHeight + 8f;
+        _totalContentHeight = measuredHeight;
+
+        float maxScroll = Math.Max(0f, _totalContentHeight - scrollBounds.Height);
+
+        if (isScrollAreaHovered && !IsAnyDropdownOpen())
         {
             float wheel = Raylib.GetMouseWheelMove();
             if (wheel != 0 && !IsMouseOverFocusedEditor(mousePos))
@@ -388,85 +511,83 @@ public class PromptLogPage : Page
         }
         _pageScrollY = Math.Clamp(_pageScrollY, 0f, maxScroll);
 
-        float contentWidth = bounds.Width - PageScrollbarWidth - 8f;
-        float currentY = bounds.Y - _pageScrollY;
+        float currentY = scrollBounds.Y - _pageScrollY;
 
-        // 1. Prompt Editor
-        _promptEditor.Resize(new Rectangle(bounds.X, currentY, contentWidth, PromptBoxHeight));
-        if (IsVisibleInPage(_promptEditor.Bounds, bounds) && !IsAnyDropdownOpen())
+        // 3. Single-Line PromptLog Name Box
+        _promptEditor.Resize(new Rectangle(scrollBounds.X, currentY, contentWidth, promptLogH));
+        if (IsVisibleInPage(_promptEditor.Bounds, scrollBounds) && !IsAnyDropdownOpen())
         {
             _promptEditor.Update();
-        }
-        currentY += PromptBoxHeight + SectionGap;
 
-        // 2. Dynamic Code Blocks
+            if (_promptEditor.Text.Contains('\n'))
+            {
+                _promptEditor.Text = _promptEditor.Text.Replace("\n", "");
+            }
+        }
+        currentY += promptLogH + SectionGap;
+
+        // 4. Dynamic Code Blocks
         for (int i = 0; i < _codeBlocks.Count; i++)
         {
             var block = _codeBlocks[i];
-            block.RefreshOptions(_state);
 
-            float cursorX = bounds.X;
+            float toolbarBottomY = LayoutBlockToolbar(block, scrollBounds.X, currentY, contentWidth, btnHeight);
 
-            // Action Type dropdown
-            float typeBtnWidth = MeasureButtonWidth(block.TypeDropdown.TriggerButton.Text);
-            block.TypeDropdown.TriggerButton.Bounds = new Rectangle(cursorX, currentY, typeBtnWidth, btnHeight);
-            cursorX += typeBtnWidth + ControlGap;
+            // Helper to check if any dropdown OTHER than 'current' is open
+            bool IsOtherDropdownOpen(DropdownMenu current)
+            {
+                if (_addBlockDropdown.IsOpen) return true;
+                foreach (var b in _codeBlocks)
+                {
+                    if (b.TypeDropdown != current && b.TypeDropdown.IsOpen) return true;
+                    if (b.FolderDropdown != current && b.FolderDropdown.IsOpen) return true;
+                    if (b.TargetDropdown != current && b.TargetDropdown.IsOpen) return true;
+                    foreach (var sd in b.SecondaryDropdowns)
+                    {
+                        if (sd != current && sd.IsOpen) return true;
+                    }
+                }
+                return false;
+            }
 
-            bool otherThanTypeOpen = _addBlockDropdown.IsOpen ||
-                                     block.TargetDropdown.IsOpen ||
-                                     block.FolderDropdown.IsOpen ||
-                                     _codeBlocks.Any(b => b != block && (b.TypeDropdown.IsOpen || b.TargetDropdown.IsOpen || b.FolderDropdown.IsOpen));
-
-            if ((IsVisibleInPage(block.TypeDropdown.TriggerButton.Bounds, bounds) || block.TypeDropdown.IsOpen) && !otherThanTypeOpen)
+            if ((IsVisibleInPage(block.TypeDropdown.TriggerButton.Bounds, scrollBounds) || block.TypeDropdown.IsOpen) &&
+                !IsOtherDropdownOpen(block.TypeDropdown))
             {
                 block.TypeDropdown.Update();
             }
 
-            // Folder dropdown (driven by IModification.ShowFolderSelector)
-            if (block.Modification.ShowFolderSelector && _state.ProjectFolders.Count > 1)
+            if (block.Modification.ShowFolderSelector && _state.ProjectFolders.Count > 1 &&
+                (IsVisibleInPage(block.FolderDropdown.TriggerButton.Bounds, scrollBounds) || block.FolderDropdown.IsOpen) &&
+                !IsOtherDropdownOpen(block.FolderDropdown))
             {
-                float folderBtnWidth = MeasureButtonWidth(block.FolderDropdown.TriggerButton.Text);
-                block.FolderDropdown.TriggerButton.Bounds = new Rectangle(cursorX, currentY, folderBtnWidth, btnHeight);
-                cursorX += folderBtnWidth + ControlGap;
-
-                bool otherThanFolderOpen = _addBlockDropdown.IsOpen ||
-                                           block.TypeDropdown.IsOpen ||
-                                           block.TargetDropdown.IsOpen ||
-                                           _codeBlocks.Any(b => b != block && (b.TypeDropdown.IsOpen || b.TargetDropdown.IsOpen || b.FolderDropdown.IsOpen));
-
-                if ((IsVisibleInPage(block.FolderDropdown.TriggerButton.Bounds, bounds) || block.FolderDropdown.IsOpen) && !otherThanFolderOpen)
-                {
-                    block.FolderDropdown.Update();
-                }
+                block.FolderDropdown.Update();
             }
 
-            // Target dropdown
-            float targetBtnWidth = MeasureButtonWidth(block.TargetDropdown.TriggerButton.Text);
-            block.TargetDropdown.TriggerButton.Bounds = new Rectangle(cursorX, currentY, targetBtnWidth, btnHeight);
-
-            bool otherThanTargetOpen = _addBlockDropdown.IsOpen ||
-                                       block.TypeDropdown.IsOpen ||
-                                       block.FolderDropdown.IsOpen ||
-                                       _codeBlocks.Any(b => b != block && (b.TypeDropdown.IsOpen || b.TargetDropdown.IsOpen || b.FolderDropdown.IsOpen));
-
-            if ((IsVisibleInPage(block.TargetDropdown.TriggerButton.Bounds, bounds) || block.TargetDropdown.IsOpen) && !otherThanTargetOpen)
+            if (block.Modification.ShowPrimaryTarget &&
+                (IsVisibleInPage(block.TargetDropdown.TriggerButton.Bounds, scrollBounds) || block.TargetDropdown.IsOpen) &&
+                !IsOtherDropdownOpen(block.TargetDropdown))
             {
                 block.TargetDropdown.Update();
             }
 
-            // Remove button (far right)
-            float removeBtnWidth = MeasureButtonWidth(block.RemoveButton.Text);
-            block.RemoveButton.Bounds = new Rectangle(bounds.X + contentWidth - removeBtnWidth, currentY, removeBtnWidth, btnHeight);
-            if (IsVisibleInPage(block.RemoveButton.Bounds, bounds) && !IsAnyDropdownOpen())
+            foreach (var secondary in block.SecondaryDropdowns.ToArray())
+            {
+                if ((IsVisibleInPage(secondary.TriggerButton.Bounds, scrollBounds) || secondary.IsOpen) &&
+                    !IsOtherDropdownOpen(secondary))
+                {
+                    secondary.Update();
+                }
+            }
+
+            if (IsVisibleInPage(block.RemoveButton.Bounds, scrollBounds) && !IsAnyDropdownOpen())
             {
                 block.RemoveButton.Update();
             }
 
-            currentY += btnHeight + ControlGap;
+            currentY = toolbarBottomY + ControlGap;
 
-            // CodeEditor
-            block.Editor.Resize(new Rectangle(bounds.X, currentY, contentWidth, CodeBoxHeight));
-            if (IsVisibleInPage(block.Editor.Bounds, bounds) && !IsAnyDropdownOpen())
+            block.Editor.Resize(new Rectangle(scrollBounds.X, currentY, contentWidth, CodeBoxHeight));
+            if (IsVisibleInPage(block.Editor.Bounds, scrollBounds) && !IsAnyDropdownOpen())
             {
                 block.Editor.Update();
             }
@@ -479,26 +600,23 @@ public class PromptLogPage : Page
             }
         }
 
-        // 3. Bottom Action Row
-        bool anyBlockDropdownOpen = _codeBlocks.Any(b => b.TypeDropdown.IsOpen || b.TargetDropdown.IsOpen || b.FolderDropdown.IsOpen);
-        float addBtnWidth = MeasureButtonWidth(_addBlockDropdown.TriggerButton.Text);
-        _addBlockDropdown.TriggerButton.Bounds = new Rectangle(bounds.X, currentY, addBtnWidth, btnHeight);
+        // 5. "+ Add Code Block v" Button
+        bool anyBlockDropdownOpen = _codeBlocks.Any(b =>
+            b.TypeDropdown.IsOpen ||
+            b.TargetDropdown.IsOpen ||
+            b.FolderDropdown.IsOpen ||
+            b.SecondaryDropdowns.Any(sd => sd.IsOpen));
 
-        if ((IsVisibleInPage(_addBlockDropdown.TriggerButton.Bounds, bounds) || _addBlockDropdown.IsOpen) && !anyBlockDropdownOpen)
+        float addBtnWidth = MeasureButtonWidth(_addBlockDropdown.TriggerButton.Text);
+        _addBlockDropdown.TriggerButton.Bounds = new Rectangle(scrollBounds.X, currentY, addBtnWidth, btnHeight);
+
+        if ((IsVisibleInPage(_addBlockDropdown.TriggerButton.Bounds, scrollBounds) || _addBlockDropdown.IsOpen) && !anyBlockDropdownOpen)
         {
             _addBlockDropdown.Update();
         }
 
-        float addToProjWidth = MeasureButtonWidth(_addToProjectBtn.Text);
-        _addToProjectBtn.Bounds = new Rectangle(bounds.X + contentWidth - addToProjWidth, currentY, addToProjWidth, btnHeight);
-
-        if (IsVisibleInPage(_addToProjectBtn.Bounds, bounds) && !IsAnyDropdownOpen())
-        {
-            _addToProjectBtn.Update();
-        }
-
-        // Click-to-focus handling
-        if (!IsAnyDropdownOpen() && Raylib.IsMouseButtonPressed(MouseButton.Left) && isPageHovered)
+        // 6. Click-to-focus handling inside scrollBounds
+        if (!IsAnyDropdownOpen() && Raylib.IsMouseButtonPressed(MouseButton.Left) && isScrollAreaHovered)
         {
             if (Raylib.CheckCollisionPointRec(mousePos, _promptEditor.Bounds))
             {
@@ -520,72 +638,91 @@ public class PromptLogPage : Page
 
     public override void Draw(Rectangle bounds)
     {
-        Raylib.BeginScissorMode((int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height);
-
         float btnHeight = Theme.RowHeight;
-        float currentY = bounds.Y - _pageScrollY;
+        float promptLogH = PromptLogBoxHeight;
 
-        // 1. Prompt Editor
-        if (IsVisibleInPage(_promptEditor.Bounds, bounds))
+        // 1. Draw Fixed Top Action Bar
+        _cancelBtn.Draw();
+        _addToProjectBtn.Draw();
+
+        float scrollAreaY = bounds.Y + btnHeight + HeaderBottomGap;
+        float scrollAreaH = Math.Max(100f, bounds.Height - btnHeight - HeaderBottomGap);
+        Rectangle scrollBounds = new Rectangle(bounds.X, scrollAreaY, bounds.Width, scrollAreaH);
+
+        // 2. Clip Scrollable Content below Header
+        Raylib.BeginScissorMode((int)scrollBounds.X, (int)scrollBounds.Y, (int)scrollBounds.Width, (int)scrollBounds.Height);
+
+        float contentWidth = scrollBounds.Width - PageScrollbarWidth - 8f;
+        float currentY = scrollBounds.Y - _pageScrollY;
+
+        if (IsVisibleInPage(_promptEditor.Bounds, scrollBounds))
         {
             _promptEditor.Draw();
-            Raylib.BeginScissorMode((int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height);
+            Raylib.BeginScissorMode((int)scrollBounds.X, (int)scrollBounds.Y, (int)scrollBounds.Width, (int)scrollBounds.Height);
         }
-        currentY += PromptBoxHeight + SectionGap;
+        currentY += promptLogH + SectionGap;
 
-        // 2. Code Blocks
         foreach (var block in _codeBlocks)
         {
-            if (IsVisibleInPage(block.TypeDropdown.TriggerButton.Bounds, bounds))
+            float toolbarBottomY = LayoutBlockToolbar(block, scrollBounds.X, currentY, contentWidth, btnHeight);
+
+            if (IsVisibleInPage(block.TypeDropdown.TriggerButton.Bounds, scrollBounds))
                 block.TypeDropdown.DrawTrigger();
 
-            if (block.Modification.ShowFolderSelector && _state.ProjectFolders.Count > 1 && IsVisibleInPage(block.FolderDropdown.TriggerButton.Bounds, bounds))
+            if (block.Modification.ShowFolderSelector && _state.ProjectFolders.Count > 1 &&
+                IsVisibleInPage(block.FolderDropdown.TriggerButton.Bounds, scrollBounds))
                 block.FolderDropdown.DrawTrigger();
 
-            if (IsVisibleInPage(block.TargetDropdown.TriggerButton.Bounds, bounds))
+            if (block.Modification.ShowPrimaryTarget &&
+                IsVisibleInPage(block.TargetDropdown.TriggerButton.Bounds, scrollBounds))
                 block.TargetDropdown.DrawTrigger();
 
-            if (IsVisibleInPage(block.RemoveButton.Bounds, bounds))
+            foreach (var secondary in block.SecondaryDropdowns)
+            {
+                if (IsVisibleInPage(secondary.TriggerButton.Bounds, scrollBounds))
+                    secondary.DrawTrigger();
+            }
+
+            if (IsVisibleInPage(block.RemoveButton.Bounds, scrollBounds))
                 block.RemoveButton.Draw();
 
-            currentY += btnHeight + ControlGap;
+            currentY = toolbarBottomY + ControlGap;
 
-            if (IsVisibleInPage(block.Editor.Bounds, bounds))
+            if (IsVisibleInPage(block.Editor.Bounds, scrollBounds))
             {
                 block.Editor.Draw();
-                Raylib.BeginScissorMode((int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height);
+                Raylib.BeginScissorMode((int)scrollBounds.X, (int)scrollBounds.Y, (int)scrollBounds.Width, (int)scrollBounds.Height);
             }
 
             currentY += CodeBoxHeight + SectionGap;
         }
 
-        // 3. Bottom Action Row
-        if (IsVisibleInPage(_addBlockDropdown.TriggerButton.Bounds, bounds))
+        if (IsVisibleInPage(_addBlockDropdown.TriggerButton.Bounds, scrollBounds))
             _addBlockDropdown.DrawTrigger();
-
-        if (IsVisibleInPage(_addToProjectBtn.Bounds, bounds))
-            _addToProjectBtn.Draw();
 
         Raylib.EndScissorMode();
 
-        // 4. Page Scrollbar & Open Dropdown Menus
-        DrawPageScrollbar(bounds);
+        // 3. Draw Page Scrollbar & All Open Dropdown Menus ON TOP
+        DrawPageScrollbar(scrollBounds);
 
         foreach (var block in _codeBlocks)
         {
             block.TypeDropdown.DrawMenu();
             if (block.Modification.ShowFolderSelector && _state.ProjectFolders.Count > 1)
                 block.FolderDropdown.DrawMenu();
-            block.TargetDropdown.DrawMenu();
+            if (block.Modification.ShowPrimaryTarget)
+                block.TargetDropdown.DrawMenu();
+            foreach (var secondary in block.SecondaryDropdowns)
+                secondary.DrawMenu();
         }
         _addBlockDropdown.DrawMenu();
 
-        // 5. Status Toast
+        // 4. Status Toast
         if (!string.IsNullOrEmpty(_statusBanner))
         {
             int msgW = Raylib.MeasureText(_statusBanner, Theme.FontSize);
-            float toastX = bounds.X + bounds.Width - msgW - 36f;
-            float toastY = bounds.Y + 8f;
+            float toastX = scrollBounds.X + scrollBounds.Width - msgW - 36f;
+            float toastY = scrollBounds.Y + 8f;
 
             Raylib.DrawRectangleRounded(new Rectangle(toastX, toastY, msgW + 24f, Theme.RowHeight), 0.2f, 6, new Color(36, 98, 58, 240));
             Raylib.DrawText(_statusBanner, (int)toastX + 12, (int)(toastY + (Theme.RowHeight - Theme.FontSize) / 2f), Theme.FontSize, Theme.TextPrimary);

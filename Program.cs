@@ -17,6 +17,8 @@ class Program
         pages.AddPage(new ProjectViewPage(state));
         pages.AddPage(new PromptLogPage(state));
         pages.AddPage(new RunGamePage(state));
+        pages.AddPage(new UndoPage(state));
+        pages.AddPage(new ViewPromptLogPage(state));
 
         while (!Raylib.WindowShouldClose())
         {
