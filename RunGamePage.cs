@@ -6,7 +6,7 @@ using Raylib_cs;
 public class RunGamePage : Page
 {
     private readonly AppState _state;
-    private readonly TextEditor _errorEditor;
+    private readonly TextEditor _outputEditor;
     private readonly Button _stopBtn;
     private readonly Button _restartBtn;
 
@@ -15,6 +15,8 @@ public class RunGamePage : Page
     private int _texWidth = 0;
     private int _texHeight = 0;
     private bool _hasError = false;
+    private bool _isInitOnly = false;
+    private int _lastConsoleLength = 0;
 
     private const float ControlGap = 8f;
 
@@ -22,14 +24,11 @@ public class RunGamePage : Page
     {
         _state = state;
 
-        _errorEditor = new TextEditor(new Rectangle())
+        _outputEditor = new TextEditor(new Rectangle())
         {
             IsFocused = false,
             IsReadOnly = true,
-            BackgroundColor = new Color(18, 18, 22, 255),
-            TextColor = new Color(240, 110, 110, 255),
-            FocusedBorderColor = new Color(150, 45, 50, 255),
-            UnfocusedBorderColor = new Color(150, 45, 50, 255)
+            BackgroundColor = new Color(18, 18, 22, 255)
         };
 
         _stopBtn = new Button(new Rectangle(), "<- Stop & Back")
@@ -57,57 +56,89 @@ public class RunGamePage : Page
         CleanupSession();
     }
 
-    private void SetRuntimeError(string errorMessage)
+    private void SetOutputText(string text, bool isError)
     {
-        _hasError = true;
-        _errorEditor.Text = errorMessage;
-        _errorEditor.IsFocused = true;
+        _hasError = isError;
+        _outputEditor.Text = text;
+        _outputEditor.TextColor = isError ? new Color(240, 110, 110, 255) : new Color(135, 225, 160, 255);
+        Color border = isError ? new Color(150, 45, 50, 255) : new Color(36, 98, 58, 255);
+        _outputEditor.FocusedBorderColor = border;
+        _outputEditor.UnfocusedBorderColor = border;
+        if (isError) _outputEditor.IsFocused = true;
     }
 
     private void StartSession()
     {
         CleanupSession();
         _hasError = false;
-        _errorEditor.Text = "";
+        _isInitOnly = false;
+        _lastConsoleLength = 0;
+        _outputEditor.Text = "";
 
         var result = RoslynRunner.CompileGame(_state.ProjectFiles);
         if (!result.Success || result.Session == null)
         {
-            SetRuntimeError(result.Message);
+            SetOutputText(result.Message, isError: true);
             return;
         }
 
         _session = result.Session;
+        _isInitOnly = !_session.HasLoopMethods;
 
-        // Calculate initial viewport dimensions and mouse coordinates before Init() runs
         float viewX = 20f;
         float viewY = 20f + Theme.RowHeight + ControlGap;
         int initialW = Math.Max(64, Raylib.GetScreenWidth() - 40);
         int initialH = Math.Max(64, Raylib.GetScreenHeight() - 40 - (int)Theme.RowHeight - (int)ControlGap);
 
-        _session.SetViewportSize(initialW, initialH);
+        EnsureRenderTextureSize(initialW, initialH);
+        _session.SetViewportSize(_texWidth, _texHeight);
 
         Vector2 rawMouse = Raylib.GetMousePosition();
         _session.SetMousePosition(new Vector2(rawMouse.X - viewX, rawMouse.Y - viewY));
 
         try
         {
+            Raylib.BeginTextureMode(_viewportTexture);
+            Raylib.ClearBackground(new Color(18, 18, 22, 255));
             _session.InvokeInit();
+            Raylib.EndTextureMode();
+
             if (_session.IsExitRequested)
             {
                 Manager.SwitchTo<ProjectViewPage>();
                 return;
             }
+
+            SyncLiveConsoleOutput();
+
+            if (_isInitOnly && string.IsNullOrWhiteSpace(_session.ConsoleOutput))
+            {
+                SetOutputText($"{_session.ClassName}.Init() finished.", isError: false);
+            }
         }
         catch (TargetInvocationException tie)
         {
-            SetRuntimeError($"[Init Error] {tie.InnerException?.GetType().Name}: {tie.InnerException?.Message}\n{tie.InnerException?.StackTrace}");
+            Raylib.EndTextureMode();
+            SetOutputText($"[Init Error] {tie.InnerException?.GetType().Name}: {tie.InnerException?.Message}\n{tie.InnerException?.StackTrace}", isError: true);
             CleanupSession();
         }
         catch (Exception ex)
         {
-            SetRuntimeError($"[Init Error] {ex.Message}\n{ex.StackTrace}");
+            Raylib.EndTextureMode();
+            SetOutputText($"[Init Error] {ex.Message}\n{ex.StackTrace}", isError: true);
             CleanupSession();
+        }
+    }
+
+    private void SyncLiveConsoleOutput()
+    {
+        if (_session == null) return;
+
+        string currentOutput = _session.ConsoleOutput;
+        if (currentOutput.Length != _lastConsoleLength)
+        {
+            _lastConsoleLength = currentOutput.Length;
+            SetOutputText(currentOutput.TrimEnd('\n'), isError: false);
         }
     }
 
@@ -152,6 +183,11 @@ public class RunGamePage : Page
         _session.SetMousePosition(localMouse);
     }
 
+    private bool ShouldShowConsolePanel()
+    {
+        return _isInitOnly || _lastConsoleLength > 0;
+    }
+
     public override void Update(Rectangle bounds)
     {
         float btnH = Theme.RowHeight;
@@ -167,19 +203,34 @@ public class RunGamePage : Page
 
         float viewY = bounds.Y + btnH + ControlGap;
         float viewH = bounds.Height - btnH - ControlGap;
-        Rectangle viewBounds = new Rectangle(bounds.X, viewY, bounds.Width, viewH);
+        Rectangle fullArea = new Rectangle(bounds.X, viewY, bounds.Width, viewH);
 
         if (_hasError)
         {
-            _errorEditor.Resize(viewBounds);
-            _errorEditor.Update();
+            _outputEditor.Resize(fullArea);
+            _outputEditor.Update();
             return;
         }
 
         if (_session == null) return;
 
-        EnsureRenderTextureSize((int)bounds.Width, (int)viewH);
-        UpdateSessionViewportAndMouse(viewBounds);
+        bool showConsole = ShouldShowConsolePanel();
+        float consoleH = showConsole ? Math.Min(200f, viewH * 0.35f) : 0f;
+        float consoleGap = showConsole ? ControlGap : 0f;
+
+        Rectangle gameBounds = new Rectangle(fullArea.X, fullArea.Y, fullArea.Width, fullArea.Height - consoleH - consoleGap);
+        Rectangle consoleBounds = new Rectangle(fullArea.X, gameBounds.Y + gameBounds.Height + consoleGap, fullArea.Width, consoleH);
+
+        if (_isInitOnly)
+        {
+            _outputEditor.Resize(consoleBounds);
+            _outputEditor.Update();
+            return;
+        }
+
+        // Standard Update/Draw loop mode
+        EnsureRenderTextureSize((int)gameBounds.Width, (int)gameBounds.Height);
+        UpdateSessionViewportAndMouse(gameBounds);
 
         try
         {
@@ -195,17 +246,25 @@ public class RunGamePage : Page
             Raylib.ClearBackground(new Color(18, 18, 22, 255));
             _session.InvokeDraw();
             Raylib.EndTextureMode();
+
+            SyncLiveConsoleOutput();
+
+            if (ShouldShowConsolePanel())
+            {
+                _outputEditor.Resize(consoleBounds);
+                _outputEditor.Update();
+            }
         }
         catch (TargetInvocationException tie)
         {
             Raylib.EndTextureMode();
-            SetRuntimeError($"[Runtime Exception] {tie.InnerException?.GetType().Name}: {tie.InnerException?.Message}\n{tie.InnerException?.StackTrace}");
+            SetOutputText($"[Runtime Exception] {tie.InnerException?.GetType().Name}: {tie.InnerException?.Message}\n{tie.InnerException?.StackTrace}", isError: true);
             CleanupSession();
         }
         catch (Exception ex)
         {
             Raylib.EndTextureMode();
-            SetRuntimeError($"[Runtime Error] {ex.Message}\n{ex.StackTrace}");
+            SetOutputText($"[Runtime Error] {ex.Message}\n{ex.StackTrace}", isError: true);
             CleanupSession();
         }
     }
@@ -218,21 +277,32 @@ public class RunGamePage : Page
 
         float viewY = bounds.Y + btnH + ControlGap;
         float viewH = bounds.Height - btnH - ControlGap;
-        Rectangle viewBounds = new Rectangle(bounds.X, viewY, bounds.Width, viewH);
+        Rectangle fullArea = new Rectangle(bounds.X, viewY, bounds.Width, viewH);
 
         if (_hasError)
         {
-            _errorEditor.Draw();
+            _outputEditor.Draw();
             return;
         }
 
-        Raylib.DrawRectangleRec(viewBounds, new Color(15, 15, 18, 255));
-        Raylib.DrawRectangleLinesEx(viewBounds, 2, Theme.Border);
+        bool showConsole = ShouldShowConsolePanel();
+        float consoleH = showConsole ? Math.Min(200f, viewH * 0.35f) : 0f;
+        float consoleGap = showConsole ? ControlGap : 0f;
+
+        Rectangle gameBounds = new Rectangle(fullArea.X, fullArea.Y, fullArea.Width, fullArea.Height - consoleH - consoleGap);
+
+        Raylib.DrawRectangleRec(gameBounds, new Color(15, 15, 18, 255));
+        Raylib.DrawRectangleLinesEx(gameBounds, 2, Theme.Border);
 
         if (_session != null && _texWidth > 0 && _texHeight > 0)
         {
             Rectangle sourceRec = new Rectangle(0, 0, _texWidth, -_texHeight);
-            Raylib.DrawTextureRec(_viewportTexture.Texture, sourceRec, new Vector2(viewBounds.X, viewBounds.Y), Color.White);
+            Raylib.DrawTextureRec(_viewportTexture.Texture, sourceRec, new Vector2(gameBounds.X, gameBounds.Y), Color.White);
+        }
+
+        if (showConsole)
+        {
+            _outputEditor.Draw();
         }
     }
 }

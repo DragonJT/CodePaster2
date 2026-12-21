@@ -493,3 +493,99 @@ public class ReplaceBodyModification : IModification
         return true;
     }
 }
+
+// 8. DELETE FILE
+public class DeleteFileModification : IModification
+{
+    public string DisplayName => "Delete File";
+    public int Order => 8;
+    public bool ShowFolderSelector => false;
+    public bool ShowPrimaryTarget => true;
+    public bool ShowCodeEditor => false;
+    public string TargetPlaceholder => "Select File to Delete v";
+
+    public List<string> GetTargetOptions(AppState state, string snippetCode)
+    {
+        if (state.ProjectFiles.Count == 0)
+            return new List<string> { "(No project files)" };
+
+        return state.ProjectFiles.Select(f => f.FullPath).ToList();
+    }
+
+    public bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel)
+    {
+        // Keep existing selection valid if it still exists
+        if (!string.IsNullOrEmpty(context.FileName))
+        {
+            var existing = state.ProjectFiles.FirstOrDefault(f =>
+                f.Folder == context.Folder && f.FileName == context.FileName);
+
+            if (existing != null)
+            {
+                displayLabel = $"{existing.FullPath} v";
+                return true;
+            }
+        }
+
+        displayLabel = "";
+        return false;
+    }
+
+    public void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel)
+    {
+        var match = state.ProjectFiles.FirstOrDefault(f =>
+            f.FullPath.Equals(selectedOption, StringComparison.OrdinalIgnoreCase));
+
+        if (match != null)
+        {
+            context.Folder = match.Folder;
+            context.FileName = match.FileName;
+            displayLabel = $"{match.FullPath} v";
+            return;
+        }
+
+        displayLabel = TargetPlaceholder;
+    }
+
+    public bool Apply(AppState state, ModificationContext context)
+    {
+        if (string.IsNullOrWhiteSpace(context.FileName)) return false;
+
+        int removedCount = state.ProjectFiles.RemoveAll(f =>
+            f.Folder == context.Folder && f.FileName == context.FileName);
+
+        return removedCount > 0;
+    }
+}
+
+// 9. CLEAR ALL FILES (wipes all current project files and subfolders to start fresh)
+public class ClearAllFilesModification : IModification
+{
+    public string DisplayName => "Clear All Files";
+    public int Order => 9;
+    public bool ShowFolderSelector => false;
+    public bool ShowPrimaryTarget => false;
+    public bool ShowCodeEditor => false;
+    public string TargetPlaceholder => "";
+
+    public List<string> GetTargetOptions(AppState state, string snippetCode) => new();
+
+    public bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel)
+    {
+        displayLabel = "";
+        return false;
+    }
+
+    public void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel)
+    {
+        displayLabel = "";
+    }
+
+    public bool Apply(AppState state, ModificationContext context)
+    {
+        state.ProjectFiles.Clear();
+        state.ProjectFolders.Clear();
+        state.ProjectFolders.Add("");
+        return true;
+    }
+}

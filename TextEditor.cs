@@ -17,7 +17,8 @@ public class TextEditor
 
     // Scroll state
     protected Vector2 _scrollOffset = Vector2.Zero;
-    protected const int ScrollbarThickness = 8;
+    protected const int ScrollbarThickness = VerticalScrollbar.DefaultWidth;
+    private readonly VerticalScrollbar _vScrollbar = new();
 
     public Rectangle Bounds { get; set; }
     public int Padding { get; set; } = 10;
@@ -31,15 +32,13 @@ public class TextEditor
     public Color TextColor { get; set; } = new Color(212, 212, 212, 255);
     public Color CursorColor { get; set; } = new Color(220, 220, 220, 255);
     public Color SelectionColor { get; set; } = new Color(38, 79, 120, 255);
-    public Color ScrollbarTrackColor { get; set; } = new Color(37, 37, 38, 255);
-    public Color ScrollbarThumbColor { get; set; } = new Color(90, 90, 95, 255);
 
     public string Text
     {
         get => _text;
         set
         {
-            _text = value ?? "";
+            _text = (value ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
             _cursorIndex = Math.Clamp(_cursorIndex, 0, _text.Length);
             _selectionAnchor = _cursorIndex;
         }
@@ -63,17 +62,35 @@ public class TextEditor
         ClampScroll();
     }
 
+    private Rectangle GetScrollbarTrackBounds()
+    {
+        return new Rectangle(
+            Bounds.X + Bounds.Width - ScrollbarThickness - 2,
+            Bounds.Y + 2,
+            ScrollbarThickness,
+            Bounds.Height - 4
+        );
+    }
+
     public void Update()
     {
         Vector2 mousePos = Raylib.GetMousePosition();
         bool isHovered = Raylib.CheckCollisionPointRec(mousePos, Bounds);
         bool isShiftDown = Raylib.IsKeyDown(KeyboardKey.LeftShift) || Raylib.IsKeyDown(KeyboardKey.RightShift);
 
-        // Start mouse selection / focus (allowed even when IsReadOnly is true)
+        string[] lines = _text.Split('\n');
+        float contentHeight = lines.Length * Theme.RowHeight;
+        Rectangle trackBounds = GetScrollbarTrackBounds();
+        bool isOverScrollbar = contentHeight > ViewHeight && Raylib.CheckCollisionPointRec(mousePos, trackBounds);
+
+        // 1. Update Thick Draggable Vertical Scrollbar
+        _scrollOffset.Y = _vScrollbar.Update(trackBounds, _scrollOffset.Y, contentHeight, ViewHeight);
+
+        // 2. Start mouse text selection / focus (skip if clicking/dragging the scrollbar)
         if (Raylib.IsMouseButtonPressed(MouseButton.Left))
         {
             IsFocused = isHovered;
-            if (IsFocused)
+            if (IsFocused && !isOverScrollbar && !_vScrollbar.IsDragging)
             {
                 int clickedIndex = GetCharIndexFromMouse(mousePos);
                 _cursorIndex = clickedIndex;
@@ -87,7 +104,7 @@ public class TextEditor
             }
         }
 
-        // Update selection while dragging mouse
+        // 3. Update selection while dragging mouse
         if (_isDraggingSelection)
         {
             if (Raylib.IsMouseButtonDown(MouseButton.Left))
@@ -102,8 +119,8 @@ public class TextEditor
             }
         }
 
-        // Mouse wheel scrolling when hovering
-        if (isHovered)
+        // 4. Mouse wheel scrolling when hovering
+        if (isHovered && !_vScrollbar.IsDragging)
         {
             float wheel = Raylib.GetMouseWheelMove();
             if (wheel != 0)
@@ -377,7 +394,7 @@ public class TextEditor
 
         Raylib.EndScissorMode();
 
-        // Dark Scrollbar
+        // Thick Draggable Scrollbar
         DrawVerticalScrollbar(lines.Length);
     }
 
@@ -432,20 +449,7 @@ public class TextEditor
     private void DrawVerticalScrollbar(int lineCount)
     {
         float contentHeight = lineCount * Theme.RowHeight;
-        if (contentHeight <= ViewHeight) return;
-
-        float trackX = Bounds.X + Bounds.Width - ScrollbarThickness - 3;
-        float trackY = Bounds.Y + 4;
-        float trackHeight = Bounds.Height - 8;
-
-        Raylib.DrawRectangle((int)trackX, (int)trackY, ScrollbarThickness, (int)trackHeight, ScrollbarTrackColor);
-
-        float thumbHeight = Math.Max(20f, (ViewHeight / contentHeight) * trackHeight);
-        float maxScrollY = contentHeight - ViewHeight;
-        float scrollRatio = Math.Clamp(_scrollOffset.Y / maxScrollY, 0f, 1f);
-        float thumbY = trackY + scrollRatio * (trackHeight - thumbHeight);
-
-        Raylib.DrawRectangle((int)trackX, (int)thumbY, ScrollbarThickness, (int)thumbHeight, ScrollbarThumbColor);
+        _vScrollbar.Draw(GetScrollbarTrackBounds(), _scrollOffset.Y, contentHeight, ViewHeight);
     }
 
     private void EnsureCursorVisible()

@@ -18,6 +18,7 @@ class Program
         pages.AddPage(new BeginProjectPage(state));
         pages.AddPage(new ProjectViewPage(state));
         pages.AddPage(new PromptLogPage(state));
+        pages.AddPage(new DiffPage(state));
         pages.AddPage(new RunGamePage(state));
         pages.AddPage(new UndoPage(state));
         pages.AddPage(new ViewPromptLogPage(state));

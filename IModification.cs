@@ -25,15 +25,16 @@ public interface IModification
     int Order { get; }
     bool ShowFolderSelector { get; }
     bool ShowPrimaryTarget { get; }
+    bool ShowCodeEditor => true;
     string TargetPlaceholder { get; }
 
     List<string> GetTargetOptions(AppState state, string snippetCode);
     bool TryAutoSelectTarget(AppState state, string snippetCode, ModificationContext context, out string displayLabel);
     void OnTargetSelected(AppState state, string selectedOption, ModificationContext context, out string displayLabel);
 
-    // Optional extra dropdowns (used by Replace Methods to show a dropdown per detected method)
     List<SecondaryTargetSpec> GetSecondaryTargets(AppState state, ModificationContext context) => new();
     void OnSecondaryTargetSelected(AppState state, string key, string selectedOption, ModificationContext context) { }
 
     bool Apply(AppState state, ModificationContext context);
 }
+

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
@@ -23,7 +24,11 @@ public class CompiledGameSession : IDisposable
     private readonly PropertyInfo? _screenMouseYProp;
     private readonly PropertyInfo? _screenShouldCloseProp;
 
+    private readonly StringBuilder _consoleBuffer = new();
+
     public string ClassName { get; }
+    public bool HasLoopMethods => _updateMethod != null || _drawMethod != null;
+    public string ConsoleOutput => _consoleBuffer.ToString();
 
     public bool IsExitRequested =>
         _screenShouldCloseProp?.GetValue(null) is bool shouldClose && shouldClose;
@@ -67,19 +72,41 @@ public class CompiledGameSession : IDisposable
 
     public void InvokeInit()
     {
-        _initMethod?.Invoke(_instance, null);
+        if (_initMethod == null) return;
+        RunWithConsoleCapture(() => _initMethod.Invoke(_instance, null));
     }
 
     public void InvokeUpdate(float dt)
     {
         if (_updateMethod == null) return;
         object?[] args = _updateTakesDeltaTime ? new object?[] { dt } : Array.Empty<object?>();
-        _updateMethod.Invoke(_instance, args);
+        RunWithConsoleCapture(() => _updateMethod.Invoke(_instance, args));
     }
 
     public void InvokeDraw()
     {
-        _drawMethod?.Invoke(_instance, null);
+        if (_drawMethod == null) return;
+        RunWithConsoleCapture(() => _drawMethod.Invoke(_instance, null));
+    }
+
+    private void RunWithConsoleCapture(Action action)
+    {
+        var originalOut = Console.Out;
+        using var writer = new StringWriter();
+        try
+        {
+            Console.SetOut(writer);
+            action();
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+            string text = writer.ToString();
+            if (!string.IsNullOrEmpty(text))
+            {
+                _consoleBuffer.Append(text.Replace("\r\n", "\n").Replace("\r", "\n"));
+            }
+        }
     }
 
     public void Dispose()
@@ -133,12 +160,30 @@ public static class RoslynRunner
             path: "__EmbeddedHostGlobals.g.cs"
         ));
 
-        // 2. Gather metadata references
-        var references = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
-            .Select(a => MetadataReference.CreateFromFile(a.Location))
-            .Cast<MetadataReference>()
-            .ToList();
+        // 2. Gather metadata references (explicitly ensure System.Console and core .NET assemblies are loaded)
+        _ = typeof(Console).Assembly;
+
+        var references = new List<MetadataReference>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") is string tpa)
+        {
+            foreach (string path in tpa.Split(Path.PathSeparator))
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path) && seenPaths.Add(path))
+                {
+                    references.Add(MetadataReference.CreateFromFile(path));
+                }
+            }
+        }
+
+        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            if (!asm.IsDynamic && !string.IsNullOrWhiteSpace(asm.Location) && seenPaths.Add(asm.Location))
+            {
+                references.Add(MetadataReference.CreateFromFile(asm.Location));
+            }
+        }
 
         // 3. Compile as a DLL
         var compilation = CSharpCompilation.Create(
@@ -170,7 +215,7 @@ public static class RoslynRunner
             };
         }
 
-        // 4. Load assembly, locate [Main] class and injected Screen type
+        // 4. Load assembly, locate [Main] class (or fallback to any class with Init/Update/Draw)
         peStream.Seek(0, SeekOrigin.Begin);
         var loadContext = new AssemblyLoadContext("GameRunContext", isCollectible: true);
 
@@ -184,14 +229,15 @@ public static class RoslynRunner
                     t.IsClass &&
                     !t.IsAbstract &&
                     t.GetCustomAttributes(inherit: false)
-                    .Any(attr => attr.GetType().Name is "MainAttribute" or "Main"))
+                     .Any(attr => attr.GetType().Name is "MainAttribute" or "Main"))
                 ?? assembly.GetTypes().FirstOrDefault(t =>
                     t.IsClass &&
                     !t.IsAbstract &&
                     t.GetConstructor(Type.EmptyTypes) != null &&
-                    (t.GetMethod("Draw", Type.EmptyTypes) != null ||
-                    t.GetMethod("Update", Type.EmptyTypes) != null ||
-                    t.GetMethod("Update", new[] { typeof(float) }) != null));
+                    (t.GetMethod("Init", Type.EmptyTypes) != null ||
+                     t.GetMethod("Draw", Type.EmptyTypes) != null ||
+                     t.GetMethod("Update", Type.EmptyTypes) != null ||
+                     t.GetMethod("Update", new[] { typeof(float) }) != null));
 
             if (gameType == null)
             {
@@ -199,7 +245,7 @@ public static class RoslynRunner
                 return new RoslynCompileResult
                 {
                     Success = false,
-                    Message = "No [Main] class (or class with Update/Draw) was found."
+                    Message = "No [Main] class (or class with Init/Update/Draw) was found."
                 };
             }
 

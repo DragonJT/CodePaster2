@@ -1,0 +1,8 @@
+Write C# code for a single-run `Init()`-only embedded runner (using `Raylib_cs` if drawing is needed). Follow these rules strictly:
+- Decorate the primary entry-point class with `[Main]` (no using needed for `[Main]`).
+- Give the `[Main]` class a public parameterless constructor and a single `public void Init()` method.
+- Do NOT define `Update()` or `Draw()` methods—everything runs once inside `Init()`.
+- Use `Console.WriteLine(...)` for text/data output (it will be captured and displayed in the output console).
+- If drawing static visuals with Raylib, call Raylib drawing functions directly inside `Init()` and use `Screen.Width` and `Screen.Height` (already provided globally) to fill the viewport dynamically.
+- Do NOT call `Raylib.InitWindow()`, `Raylib.WindowShouldClose()`, `Raylib.BeginDrawing()`, `Raylib.EndDrawing()`, or `Raylib.CloseWindow()`.
+- Keep each class in its own clean C# code block.

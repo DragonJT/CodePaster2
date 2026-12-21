@@ -4,6 +4,14 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 
+public class FileDiffEntry
+{
+    public string FullPath { get; set; } = "";
+    public bool IsNewFile { get; set; }
+    public string OldCode { get; set; } = "";
+    public string NewCode { get; set; } = "";
+}
+
 public class InMemoryProjectFile
 {
     public string Folder { get; set; } = "";
@@ -49,6 +57,8 @@ public class AppState
 
     [System.Text.Json.Serialization.JsonIgnore]
     public PromptLogEntry? SelectedLogToView { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<FileDiffEntry> LastDiffs { get; } = new();
 
     public void RemovePromptLogAndRebuild(PromptLogEntry entry)
     {
@@ -122,6 +132,38 @@ public class AppState
                 Code = code
             });
         }
+    }
+
+    public void RollbackLastLogToDraft()
+    {
+        if (PromptLogs.Count == 0) return;
+
+        PromptLogEntry lastEntry = PromptLogs[^1];
+        PromptLogs.RemoveAt(PromptLogs.Count - 1);
+
+        // Restore the prompt text and code blocks back into the active draft
+        CurrentPrompt = lastEntry.Prompt;
+        CodeBlocks.Clear();
+        foreach (var block in lastEntry.Blocks)
+        {
+            CodeBlocks.Add(new CodeBlockData
+            {
+                ActionType = block.ActionType,
+                Context = new ModificationContext
+                {
+                    Folder = block.Context.Folder,
+                    FileName = block.Context.FileName,
+                    ClassName = block.Context.ClassName,
+                    MethodName = block.Context.MethodName,
+                    Code = block.Context.Code,
+                    MethodMappings = new Dictionary<string, string>(block.Context.MethodMappings)
+                }
+            });
+        }
+
+        // Reconstruct the project from the remaining logs and update the save file
+        RebuildProjectFromLogs();
+        SavePromptLogsToFile(ProjectName);
     }
 
     /// <summary>

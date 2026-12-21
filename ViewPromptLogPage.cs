@@ -9,11 +9,16 @@ public class ViewPromptLogPage : Page
     {
         public string ActionBadge { get; set; } = "";
         public List<string> TargetBadges { get; } = new();
+        public bool ShowCodeEditor { get; }
         public CodeEditor Editor { get; }
 
         public ReadOnlyBlockView(CodeBlockData data)
         {
             ActionBadge = data.ActionType;
+
+            // Hide code editor for editor-less actions (like Delete File) or blocks with no saved code
+            bool isDeleteAction = data.ActionType.Equals("Delete File", StringComparison.OrdinalIgnoreCase);
+            ShowCodeEditor = !isDeleteAction && !string.IsNullOrEmpty(data.Context.Code);
 
             if (data.Context.MethodMappings != null && data.Context.MethodMappings.Count > 0)
             {
@@ -60,6 +65,7 @@ public class ViewPromptLogPage : Page
     private readonly Button _undoDeleteBtn;
     private readonly TextEditor _promptViewer;
     private readonly List<ReadOnlyBlockView> _blockViews = new();
+    private readonly VerticalScrollbar _pageScrollbar = new();
 
     private float _pageScrollY = 0f;
     private float _totalContentHeight = 0f;
@@ -70,7 +76,7 @@ public class ViewPromptLogPage : Page
     private const float ControlGap = 8f;
     private const float HeaderBottomGap = 14f;
     private const float HorizontalPadding = 28f;
-    private const int PageScrollbarWidth = 10;
+    private const int PageScrollbarWidth = VerticalScrollbar.DefaultWidth;
 
     public ViewPromptLogPage(AppState state) : base("View PromptLog")
     {
@@ -129,11 +135,21 @@ public class ViewPromptLogPage : Page
         _promptViewer.IsFocused = (_promptViewer == target);
         foreach (var block in _blockViews)
         {
-            block.Editor.IsFocused = (block.Editor == target);
+            block.Editor.IsFocused = (block.Editor == target && block.ShowCodeEditor);
         }
     }
 
     private static float MeasureWidth(string text) => Raylib.MeasureText(text, Theme.FontSize) + HorizontalPadding;
+
+    private static Rectangle GetScrollbarTrackBounds(Rectangle scrollBounds)
+    {
+        return new Rectangle(
+            scrollBounds.X + scrollBounds.Width - PageScrollbarWidth,
+            scrollBounds.Y,
+            PageScrollbarWidth,
+            scrollBounds.Height
+        );
+    }
 
     /// <summary>
     /// Computes the wrapped badge rectangles for a block and returns the bottom Y coordinate after the badge rows.
@@ -195,18 +211,22 @@ public class ViewPromptLogPage : Page
         bool isScrollHovered = Raylib.CheckCollisionPointRec(mousePos, scrollBounds);
         float contentWidth = scrollBounds.Width - PageScrollbarWidth - 8f;
 
-        // Measure exact wrapped badge row heights for scroll clamping
+        // Measure exact wrapped badge row heights and optional editor heights
         float measuredHeight = promptH + SectionGap;
         foreach (var block in _blockViews)
         {
             float badgeBottom = LayoutBlockBadges(block, scrollBounds.X, 0f, contentWidth, btnHeight, out _, out _);
-            measuredHeight += badgeBottom + ControlGap + CodeBoxHeight + SectionGap;
+            float editorPart = block.ShowCodeEditor ? (ControlGap + CodeBoxHeight) : 0f;
+            measuredHeight += badgeBottom + editorPart + SectionGap;
         }
         _totalContentHeight = measuredHeight;
 
-        float maxScroll = Math.Max(0f, _totalContentHeight - scrollBounds.Height);
+        // Update thick draggable scrollbar + mouse wheel
+        Rectangle trackBounds = GetScrollbarTrackBounds(scrollBounds);
+        _pageScrollY = _pageScrollbar.Update(trackBounds, _pageScrollY, _totalContentHeight, scrollBounds.Height);
 
-        if (isScrollHovered)
+        float maxScroll = Math.Max(0f, _totalContentHeight - scrollBounds.Height);
+        if (isScrollHovered && !_pageScrollbar.IsDragging)
         {
             float wheel = Raylib.GetMouseWheelMove();
             if (wheel != 0 && !IsMouseOverFocusedEditor(mousePos))
@@ -220,7 +240,7 @@ public class ViewPromptLogPage : Page
 
         // Read-Only Prompt Name Box
         _promptViewer.Resize(new Rectangle(scrollBounds.X, currentY, contentWidth, promptH));
-        if (IsVisibleInPage(_promptViewer.Bounds, scrollBounds))
+        if (IsVisibleInPage(_promptViewer.Bounds, scrollBounds) && !_pageScrollbar.IsDragging)
         {
             _promptViewer.Update();
         }
@@ -230,19 +250,27 @@ public class ViewPromptLogPage : Page
         foreach (var block in _blockViews)
         {
             float badgeBottomY = LayoutBlockBadges(block, scrollBounds.X, currentY, contentWidth, btnHeight, out _, out _);
-            currentY = badgeBottomY + ControlGap;
 
-            block.Editor.Resize(new Rectangle(scrollBounds.X, currentY, contentWidth, CodeBoxHeight));
-            if (IsVisibleInPage(block.Editor.Bounds, scrollBounds))
+            if (block.ShowCodeEditor)
             {
-                block.Editor.Update();
-            }
+                currentY = badgeBottomY + ControlGap;
 
-            currentY += CodeBoxHeight + SectionGap;
+                block.Editor.Resize(new Rectangle(scrollBounds.X, currentY, contentWidth, CodeBoxHeight));
+                if (IsVisibleInPage(block.Editor.Bounds, scrollBounds) && !_pageScrollbar.IsDragging)
+                {
+                    block.Editor.Update();
+                }
+
+                currentY += CodeBoxHeight + SectionGap;
+            }
+            else
+            {
+                currentY = badgeBottomY + SectionGap;
+            }
         }
 
         // Click-to-focus for copying text (Ctrl+C)
-        if (Raylib.IsMouseButtonPressed(MouseButton.Left) && isScrollHovered)
+        if (!_pageScrollbar.IsDragging && Raylib.IsMouseButtonPressed(MouseButton.Left) && isScrollHovered)
         {
             if (Raylib.CheckCollisionPointRec(mousePos, _promptViewer.Bounds))
             {
@@ -252,7 +280,7 @@ public class ViewPromptLogPage : Page
             {
                 foreach (var block in _blockViews)
                 {
-                    if (Raylib.CheckCollisionPointRec(mousePos, block.Editor.Bounds))
+                    if (block.ShowCodeEditor && Raylib.CheckCollisionPointRec(mousePos, block.Editor.Bounds))
                     {
                         SetActiveViewer(block.Editor);
                         break;
@@ -298,16 +326,20 @@ public class ViewPromptLogPage : Page
                 out var targetRects
             );
 
-            // Draw Action Badge
+            // Draw Action Badge (reddish tint for Delete File, teal for other actions)
             if (IsVisibleInPage(actionRect, scrollBounds))
             {
-                Raylib.DrawRectangleRounded(actionRect, 0.2f, 6, new Color(35, 65, 62, 255));
+                bool isDelete = block.ActionBadge.Equals("Delete File", StringComparison.OrdinalIgnoreCase);
+                Color badgeBg = isDelete ? new Color(75, 35, 38, 255) : new Color(35, 65, 62, 255);
+                Color badgeText = isDelete ? new Color(245, 135, 135, 255) : new Color(110, 225, 200, 255);
+
+                Raylib.DrawRectangleRounded(actionRect, 0.2f, 6, badgeBg);
                 Raylib.DrawRectangleRoundedLinesEx(actionRect, 0.2f, 6, 1.5f, Theme.Border);
                 int textY = (int)(actionRect.Y + (btnHeight - Theme.FontSize) / 2f);
-                Raylib.DrawText(block.ActionBadge, (int)actionRect.X + 14, textY, Theme.FontSize, new Color(110, 225, 200, 255));
+                Raylib.DrawText(block.ActionBadge, (int)actionRect.X + 14, textY, Theme.FontSize, badgeText);
             }
 
-            // Draw Target Pill Badges (supports 1 or multiple replaced methods)
+            // Draw Target Pill Badges
             foreach (var (targetRect, badgeText) in targetRects)
             {
                 if (!IsVisibleInPage(targetRect, scrollBounds)) continue;
@@ -318,35 +350,28 @@ public class ViewPromptLogPage : Page
                 Raylib.DrawText(badgeText, (int)targetRect.X + 14, textY, Theme.FontSize, Theme.TextPrimary);
             }
 
-            currentY = badgeBottomY + ControlGap;
-
-            if (IsVisibleInPage(block.Editor.Bounds, scrollBounds))
+            if (block.ShowCodeEditor)
             {
-                block.Editor.Draw();
-                Raylib.BeginScissorMode((int)scrollBounds.X, (int)scrollBounds.Y, (int)scrollBounds.Width, (int)scrollBounds.Height);
-            }
+                currentY = badgeBottomY + ControlGap;
 
-            currentY += CodeBoxHeight + SectionGap;
+                if (IsVisibleInPage(block.Editor.Bounds, scrollBounds))
+                {
+                    block.Editor.Draw();
+                    Raylib.BeginScissorMode((int)scrollBounds.X, (int)scrollBounds.Y, (int)scrollBounds.Width, (int)scrollBounds.Height);
+                }
+
+                currentY += CodeBoxHeight + SectionGap;
+            }
+            else
+            {
+                currentY = badgeBottomY + SectionGap;
+            }
         }
 
         Raylib.EndScissorMode();
 
-        // Scrollbar
-        if (_totalContentHeight > scrollBounds.Height)
-        {
-            float trackX = scrollBounds.X + scrollBounds.Width - PageScrollbarWidth;
-            float trackY = scrollBounds.Y;
-            float trackH = scrollBounds.Height;
-
-            Raylib.DrawRectangle((int)trackX, (int)trackY, PageScrollbarWidth, (int)trackH, new Color(32, 32, 35, 255));
-
-            float thumbH = Math.Max(30f, (scrollBounds.Height / _totalContentHeight) * trackH);
-            float maxScroll = _totalContentHeight - scrollBounds.Height;
-            float ratio = Math.Clamp(_pageScrollY / maxScroll, 0f, 1f);
-            float thumbY = trackY + ratio * (trackH - thumbH);
-
-            Raylib.DrawRectangle((int)trackX, (int)thumbY, PageScrollbarWidth, (int)thumbH, new Color(95, 95, 100, 255));
-        }
+        // Thick Draggable Scrollbar
+        _pageScrollbar.Draw(GetScrollbarTrackBounds(scrollBounds), _pageScrollY, _totalContentHeight, scrollBounds.Height);
     }
 
     private bool IsMouseOverFocusedEditor(Vector2 mousePos)
@@ -356,7 +381,7 @@ public class ViewPromptLogPage : Page
 
         foreach (var block in _blockViews)
         {
-            if (block.Editor.IsFocused && Raylib.CheckCollisionPointRec(mousePos, block.Editor.Bounds))
+            if (block.ShowCodeEditor && block.Editor.IsFocused && Raylib.CheckCollisionPointRec(mousePos, block.Editor.Bounds))
                 return true;
         }
 

@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>C# WebAssembly Breakout</title>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; background: #0d1017; color: #e2e8f0; margin: 0; padding: 24px; }
+        .layout { max-width: 1240px; margin: 0 auto; display: grid; grid-template-columns: 640px 1fr; gap: 20px; align-items: start; }
+        .panel { background: #161b26; border: 1px solid #2a3447; border-radius: 10px; padding: 16px; }
+        h2 { margin: 0 0 12px 0; font-size: 16px; color: #7dd3fc; display: flex; justify-content: space-between; }
+        canvas { display: block; width: 100%; border-radius: 6px; background: #080a0f; border: 1px solid #334155; cursor: none; }
+        pre { margin: 0; background: #0b0e14; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; color: #a7f3d0; line-height: 1.45; max-height: 560px; }
+        .badge { font-size: 12px; color: #94a3b8; font-weight: normal; }
+        .controls-hint { margin-top: 10px; font-size: 13px; color: #94a3b8; }
+        kbd { background: #1e293b; border: 1px solid #475569; border-radius: 4px; padding: 2px 6px; font-size: 12px; color: #f8fafc; }
+    </style>
+</head>
+<body>
+    <div class="layout">
+        <div class="panel">
+            <h2>
+                <span>C# &rarr; WebAssembly Breakout</span>
+                <span class="badge" id="fpsLabel">0 FPS | 3337 B</span>
+            </h2>
+            <canvas id="screen" width="600" height="480" tabindex="0"></canvas>
+            <div class="controls-hint">
+                <strong>Controls:</strong> Move with <kbd>Mouse</kbd> or <kbd>A</kbd>/<kbd>D</kbd> / <kbd>&larr;</kbd><kbd>&rarr;</kbd> &bull; Launch with <kbd>Click</kbd> or <kbd>Space</kbd> &bull; <kbd>R</kbd> to restart
+            </div>
+        </div>
+
+        <div class="panel">
+            <h2>Compiled C# Game Logic</h2>
+            <pre>using System;
+using System.Runtime.InteropServices;
+
+public static class Canvas
+{
+    [DllImport("env")] public static extern void Clear(int r, int g, int b);
+    [DllImport("env")] public static extern void FillRect(double x, double y, double w, double h, int r, int g, int b, int a);
+    [DllImport("env")] public static extern void FillCircle(double x, double y, double radius, int r, int g, int b, int a);
+    [DllImport("env")] public static extern void DrawLine(double x1, double y1, double x2, double y2, double width, int r, int g, int b, int a);
+    [DllImport("env")] public static extern void DrawText(string text, double x, double y, int size, int r, int g, int b, int a);
+    [DllImport("env")] public static extern void DrawLabeledInt(string label, int value, double x, double y, int size, int r, int g, int b, int a);
+}
+
+public static class Input
+{
+    [DllImport("env")] public static extern double GetMouseX();
+    [DllImport("env")] public static extern bool IsMouseDown();
+    [DllImport("env")] public static extern bool HasMouseMoved();
+    [DllImport("env")] public static extern bool IsKeyDown(int keyCode);
+}
+
+public class BreakoutGame
+{
+    static bool initialized;
+    static int[] bricks;
+    static int rows;
+    static int cols;
+    static int bricksRemaining;
+
+    static double paddleX;
+    static double paddleW;
+    static double paddleH;
+
+    static double ballX;
+    static double ballY;
+    static double ballVX;
+    static double ballVY;
+    static double ballRadius;
+    static bool ballLaunched;
+
+    static int score;
+    static int lives;
+    static bool gameOver;
+    static bool victory;
+
+    public static void ResetGame(int width, int height)
+    {
+        rows = 5;
+        cols = 10;
+        bricksRemaining = rows * cols;
+
+        for (int i = 0; i &lt; bricksRemaining; i++)
+        {
+            int row = i / cols;
+            // Top two rows take 2 hits, bottom three take 1 hit
+            bricks[i] = row &lt; 2 ? 2 : 1;
+        }
+
+        paddleW = 96.0;
+        paddleH = 14.0;
+        paddleX = (width - paddleW) * 0.5;
+
+        ballRadius = 7.0;
+        ballLaunched = false;
+        ballX = paddleX + paddleW * 0.5;
+        ballY = height - 42.0 - ballRadius;
+        ballVX = 0.0;
+        ballVY = 0.0;
+
+        score = 0;
+        lives = 3;
+        gameOver = false;
+        victory = false;
+    }
+
+    public static void RenderFrame(double time, int width, int height)
+    {
+        if (!initialized)
+        {
+            bricks = new int[50];
+            ResetGame(width, height);
+            initialized = true;
+        }
+
+        if ((gameOver || victory) &amp;&amp; Input.IsKeyDown(82)) // 'R'
+        {
+            ResetGame(width, height);
+        }
+
+        Canvas.Clear(11, 15, 25);
+
+        // Top HUD Bar
+        Canvas.FillRect(0, 0, width, 38, 18, 24, 38, 255);
+        Canvas.DrawLabeledInt("SCORE: ", score, 18, 25, 16, 110, 225, 255, 255);
+        Canvas.DrawLabeledInt("LIVES: ", lives, 250, 25, 16, 255, 120, 140, 255);
+        Canvas.DrawLabeledInt("BRICKS: ", bricksRemaining, 465, 25, 16, 130, 240, 175, 255);
+
+        double paddleY = height - 42.0;
+
+        // Update Paddle (Mouse or Keyboard)
+        if (!gameOver &amp;&amp; !victory)
+        {
+            if (Input.HasMouseMoved())
+            {
+                paddleX = Input.GetMouseX() - paddleW * 0.5;
+            }
+            if (Input.IsKeyDown(65) || Input.IsKeyDown(37)) // A or Left
+            {
+                paddleX -= 7.5;
+            }
+            if (Input.IsKeyDown(68) || Input.IsKeyDown(39)) // D or Right
+            {
+                paddleX += 7.5;
+            }
+
+            if (paddleX &lt; 8.0) paddleX = 8.0;
+            if (paddleX &gt; width - paddleW - 8.0) paddleX = width - paddleW - 8.0;
+
+            if (!ballLaunched)
+            {
+                ballX = paddleX + paddleW * 0.5;
+                ballY = paddleY - ballRadius - 1.0;
+
+                if (Input.IsMouseDown() || Input.IsKeyDown(32)) // Click or Space
+                {
+                    ballLaunched = true;
+                    ballVX = 3.4;
+                    ballVY = -4.6;
+                }
+            }
+            else
+            {
+                ballX += ballVX;
+                ballY += ballVY;
+
+                // Wall bounces
+                if (ballX - ballRadius &lt; 6.0)
+                {
+                    ballX = 6.0 + ballRadius;
+                    ballVX = -ballVX;
+                }
+                if (ballX + ballRadius &gt; width - 6.0)
+                {
+                    ballX = width - 6.0 - ballRadius;
+                    ballVX = -ballVX;
+                }
+                if (ballY - ballRadius &lt; 42.0)
+                {
+                    ballY = 42.0 + ballRadius;
+                    ballVY = -ballVY;
+                }
+
+                // Paddle bounce with angle control
+                if (ballVY &gt; 0.0 &amp;&amp;
+                    ballY + ballRadius &gt;= paddleY &amp;&amp;
+                    ballY - ballRadius &lt;= paddleY + paddleH &amp;&amp;
+                    ballX &gt;= paddleX - ballRadius &amp;&amp;
+                    ballX &lt;= paddleX + paddleW + ballRadius)
+                {
+                    double hitOffset = ((ballX - paddleX) / paddleW) * 2.0 - 1.0; // -1 to +1
+                    double speed = Math.Sqrt(ballVX * ballVX + ballVY * ballVY) * 1.015;
+                    if (speed &gt; 8.5) speed = 8.5;
+
+                    ballVX = hitOffset * (speed * 0.78);
+                    double vySq = speed * speed - ballVX * ballVX;
+                    ballVY = -Math.Sqrt(vySq &gt; 4.0 ? vySq : 4.0);
+                    ballY = paddleY - ballRadius - 1.0;
+                }
+
+                // Ball fell below paddle
+                if (ballY - ballRadius &gt; height)
+                {
+                    lives--;
+                    if (lives &lt;= 0)
+                    {
+                        gameOver = true;
+                    }
+                    else
+                    {
+                        ballLaunched = false;
+                        ballX = paddleX + paddleW * 0.5;
+                        ballY = paddleY - ballRadius - 1.0;
+                    }
+                }
+            }
+        }
+
+        // Brick Grid Render &amp; Collision
+        double brickPad = 6.0;
+        double brickW = (width - 24.0 - (cols - 1) * brickPad) / cols;
+        double brickH = 20.0;
+
+        for (int r = 0; r &lt; rows; r++)
+        {
+            for (int c = 0; c &lt; cols; c++)
+            {
+                int idx = r * cols + c;
+                int hp = bricks[idx];
+                if (hp &lt;= 0) continue;
+
+                double bx = 12.0 + c * (brickW + brickPad);
+                double by = 56.0 + r * (brickH + brickPad);
+
+                // Check AABB collision against ball
+                if (ballLaunched &amp;&amp; !gameOver &amp;&amp; !victory &amp;&amp;
+                    ballX + ballRadius &gt; bx &amp;&amp; ballX - ballRadius &lt; bx + brickW &amp;&amp;
+                    ballY + ballRadius &gt; by &amp;&amp; ballY - ballRadius &lt; by + brickH)
+                {
+                    bricks[idx] = hp - 1;
+                    if (bricks[idx] &lt;= 0)
+                    {
+                        bricksRemaining--;
+                        score += (rows - r) * 25;
+                    }
+                    else
+                    {
+                        score += 10;
+                    }
+
+                    // Determine horizontal vs vertical rebound
+                    double overlapLeft = (ballX + ballRadius) - bx;
+                    double overlapRight = (bx + brickW) - (ballX - ballRadius);
+                    double overlapTop = (ballY + ballRadius) - by;
+                    double overlapBottom = (by + brickH) - (ballY - ballRadius);
+
+                    double minX = overlapLeft &lt; overlapRight ? overlapLeft : overlapRight;
+                    double minY = overlapTop &lt; overlapBottom ? overlapTop : overlapBottom;
+
+                    if (minX &lt; minY)
+                        ballVX = -ballVX;
+                    else
+                        ballVY = -ballVY;
+
+                    if (bricksRemaining &lt;= 0)
+                        victory = true;
+                }
+
+                // Row color palette (armored 2-HP bricks glow brighter)
+                int cr = r == 0 ? 245 : (r == 1 ? 250 : (r == 2 ? 95 : (r == 3 ? 70 : 165)));
+                int cg = r == 0 ? 85  : (r == 1 ? 165 : (r == 2 ? 225 : (r == 3 ? 165 : 120)));
+                int cb = r == 0 ? 115 : (r == 1 ? 65  : (r == 2 ? 150 : (r == 3 ? 255 : 255)));
+                int alpha = hp == 2 ? 255 : 185;
+
+                Canvas.FillRect(bx, by, brickW, brickH, cr, cg, cb, alpha);
+                if (hp == 2)
+                {
+                    Canvas.FillRect(bx + 4.0, by + 4.0, brickW - 8.0, 3.0, 255, 255, 255, 160);
+                }
+            }
+        }
+
+        // Draw Paddle &amp; Ball
+        Canvas.FillRect(paddleX, paddleY, paddleW, paddleH, 90, 205, 255, 255);
+        Canvas.FillRect(paddleX + 6.0, paddleY + 2.0, paddleW - 12.0, 3.0, 220, 245, 255, 200);
+        Canvas.FillCircle(ballX, ballY, ballRadius, 255, 245, 140, 255);
+
+        // Overlay Prompts
+        if (!ballLaunched &amp;&amp; !gameOver &amp;&amp; !victory)
+        {
+            Canvas.DrawText("CLICK OR PRESS SPACE TO LAUNCH", 148, 310, 15, 180, 215, 255, 230);
+        }
+        if (gameOver)
+        {
+            Canvas.FillRect(120, 210, 360, 105, 15, 20, 32, 235);
+            Canvas.DrawText("GAME OVER", 228, 252, 26, 255, 95, 115, 255);
+            Canvas.DrawText("PRESS R TO PLAY AGAIN", 196, 286, 15, 210, 225, 240, 255);
+        }
+        if (victory)
+        {
+            Canvas.FillRect(120, 210, 360, 105, 15, 20, 32, 235);
+            Canvas.DrawText("YOU WIN!", 236, 252, 26, 100, 245, 165, 255);
+            Canvas.DrawText("PRESS R TO PLAY AGAIN", 196, 286, 15, 210, 225, 240, 255);
+        }
+    }
+}</pre>
+        </div>
+    </div>
+
+    <script>
+        const wasmBase64 = "AGFzbQEAAAABaw9gA39/fwBgCHx8fHx/f39/AGAHfHx8f39/fwBgCXx8fHx8f39/fwBgCH98fH9/f39/AGAJf398fH9/f39/AGAAAXxgAAF/YAABf2ABfwF/YAF8AXxgAXwBfGACfHwBfGACf38AYAN8f38AAsYBDQNlbnYFQ2xlYXIAAANlbnYIRmlsbFJlY3QAAQNlbnYKRmlsbENpcmNsZQACA2VudghEcmF3TGluZQADA2VudghEcmF3VGV4dAAEA2Vudg5EcmF3TGFiZWxlZEludAAFA2VudglHZXRNb3VzZVgABgNlbnYLSXNNb3VzZURvd24ABwNlbnYNSGFzTW91c2VNb3ZlZAAIA2VudglJc0tleURvd24ACQNlbnYDc2luAAoDZW52A2NvcwALA2VudgVhdGFuMgAMAwMCDQ4FAwEAAQYHAX8BQZACCwckAwlSZXNldEdhbWUADQtSZW5kZXJGcmFtZQAOBm1lbW9yeQIACqIWArgCAwF/AX8Bf0GIAUEFNgIAQZABQQo2AgBBmAFBiAEoAgBBkAEoAgBsNgIAQQAhAwJAA0ACQCADQZgBKAIASEUNAiADQZABKAIAbSECQYABKAIAIANBBGxqIAJBAkgEf0ECBUEBCzYCAAsgA0EBaiEDDAALC0GoAUQAAAAAAABYQDkDAEGwAUQAAAAAAAAsQDkDAEGgASAAt0GoASsDAKFEAAAAAAAA4D+iOQMAQdgBRAAAAAAAABxAOQMAQeABQQA2AgBBuAFBoAErAwBBqAErAwBEAAAAAAAA4D+ioDkDAEHAASABt0QAAAAAAABFQKFB2AErAwChOQMAQcgBRAAAAAAAAAAAOQMAQdABRAAAAAAAAAAAOQMAQegBQQA2AgBB8AFBAzYCAEH4AUEANgIAQYACQQA2AgAL5RMYAXwBfAF8AXwBfAF8AXwBfwF/AXwBfAF8AXwBfAF8AXwBfAF/AX8BfwF/AX8BfwF/QfgAKAIARQRAQYABIwAiGkEyQQRsaiQAIBo2AgAgASACEA1B+ABBATYCAAtB+AEoAgAEf0EBBUGAAigCAAsEf0HSABAJBUEACwRAIAEgAhANC0ELQQ9BGRAAQQC3QQC3IAG3QSa3QRJBGEEmQf8BEAFBFEHoASgCAEESt0EZt0EQQe4AQeEBQf8BQf8BEAVBHEHwASgCAEH6AbdBGbdBEEH/AUH4AEGMAUH/ARAFQSRBmAEoAgBB0QO3QRm3QRBBggFB8AFBrwFB/wEQBSACt0QAAAAAAABFQKEhA0H4ASgCAEUEf0GAAigCAEUFQQALBEAQCARAQaABEAZBqAErAwBEAAAAAAAA4D+ioTkDAAtBwQAQCQR/QQEFQSUQCQsEQEGgAUGgASsDAEQAAAAAAAAeQKE5AwALQcQAEAkEf0EBBUEnEAkLBEBBoAFBoAErAwBEAAAAAAAAHkCgOQMAC0GgASsDAEQAAAAAAAAgQGMEQEGgAUQAAAAAAAAgQDkDAAtBoAErAwAgAbdBqAErAwChRAAAAAAAACBAoWQEQEGgASABt0GoASsDAKFEAAAAAAAAIEChOQMAC0HgASgCAEUEQEG4AUGgASsDAEGoASsDAEQAAAAAAADgP6KgOQMAQcABIANB2AErAwChRAAAAAAAAPA/oTkDABAHBH9BAQVBIBAJCwRAQeABQQE2AgBByAFEMzMzMzMzC0A5AwBB0AFEZmZmZmZmEkCaOQMACwVBuAFBuAErAwBByAErAwCgOQMAQcABQcABKwMAQdABKwMAoDkDAEG4ASsDAEHYASsDAKFEAAAAAAAAGEBjBEBBuAFEAAAAAAAAGEBB2AErAwCgOQMAQcgBQcgBKwMAmjkDAAtBuAErAwBB2AErAwCgIAG3RAAAAAAAABhAoWQEQEG4ASABt0QAAAAAAAAYQKFB2AErAwChOQMAQcgBQcgBKwMAmjkDAAtBwAErAwBB2AErAwChRAAAAAAAAEVAYwRAQcABRAAAAAAAAEVAQdgBKwMAoDkDAEHQAUHQASsDAJo5AwALQdABKwMARAAAAAAAAAAAZAR/QcABKwMAQdgBKwMAoCADZgVBAAsEf0HAASsDAEHYASsDAKEgA0GwASsDAKBlBUEACwR/QbgBKwMAQaABKwMAQdgBKwMAoWYFQQALBH9BuAErAwBBoAErAwBBqAErAwCgQdgBKwMAoGUFQQALBEBBuAErAwBBoAErAwChQagBKwMAo0QAAAAAAAAAQKJEAAAAAAAA8D+hIQRByAErAwBByAErAwCiQdABKwMAQdABKwMAoqCfRD0K16NwPfA/oiEFIAVEAAAAAAAAIUBkBEBEAAAAAAAAIUAhBQtByAEgBCAFRPYoXI/C9eg/oqI5AwAgBSAFokHIASsDAEHIASsDAKKhIQZB0AEgBkQAAAAAAAAQQGQEfCAGBUQAAAAAAAAQQAufmjkDAEHAASADQdgBKwMAoUQAAAAAAADwP6E5AwALQcABKwMAQdgBKwMAoSACt2QEQEHwAUHwASgCAEEBazYCAEHwASgCAEEATARAQfgBQQE2AgAFQeABQQA2AgBBuAFBoAErAwBBqAErAwBEAAAAAAAA4D+ioDkDAEHAASADQdgBKwMAoUQAAAAAAADwP6E5AwALCwsLRAAAAAAAABhAIQcgAbdEAAAAAAAAOEChQZABKAIAQQFrtyAHoqFBkAEoAgC3oyEIRAAAAAAAADRAIQlBACEYAkADQAJAIBhBiAEoAgBIRQ0CQQAhGQJAA0ACQCAZQZABKAIASEUNAiAYQZABKAIAbCAZaiEKQYABKAIAIApBBGxqKAIAIQsgC0EATARADAELRAAAAAAAAChAIBm3IAggB6CioCEMRAAAAAAAAExAIBi3IAkgB6CioCENQeABKAIABH9B+AEoAgBFBUEACwR/QYACKAIARQVBAAsEf0G4ASsDAEHYASsDAKAgDGQFQQALBH9BuAErAwBB2AErAwChIAwgCKBjBUEACwR/QcABKwMAQdgBKwMAoCANZAVBAAsEf0HAASsDAEHYASsDAKEgDSAJoGMFQQALBEBBgAEoAgAgCkEEbGogC0EBazYCAEGAASgCACAKQQRsaigCAEEATARAQZgBQZgBKAIAQQFrNgIAQegBQegBKAIAQYgBKAIAIBhrQRlsajYCAAVB6AFB6AEoAgBBCmo2AgALQbgBKwMAQdgBKwMAoCAMoSEOIAwgCKBBuAErAwBB2AErAwChoSEPQcABKwMAQdgBKwMAoCANoSEQIA0gCaBBwAErAwBB2AErAwChoSERIA4gD2MEfCAOBSAPCyESIBAgEWMEfCAQBSARCyETIBIgE2MEQEHIAUHIASsDAJo5AwAFQdABQdABKwMAmjkDAAtBmAEoAgBBAEwEQEGAAkEBNgIACwsgGEEARgR/QfUBBSAYQQFGBH9B+gEFIBhBAkYEf0HfAAUgGEEDRgR/QcYABUGlAQsLCwshFCAYQQBGBH9B1QAFIBhBAUYEf0GlAQUgGEECRgR/QeEBBSAYQQNGBH9BpQEFQfgACwsLCyEVIBhBAEYEf0HzAAUgGEEBRgR/QcEABSAYQQJGBH9BlgEFIBhBA0YEf0H/AQVB/wELCwsLIRYgC0ECRgR/Qf8BBUG5AQshFyAMIA0gCCAJIBQgFSAWIBcQASALQQJGBEAgDEQAAAAAAAAQQKAgDUQAAAAAAAAQQKAgCEQAAAAAAAAgQKFEAAAAAAAACEBB/wFB/wFB/wFBoAEQAQsLIBlBAWohGQwACwsLIBhBAWohGAwACwtBoAErAwAgA0GoASsDAEGwASsDAEHaAEHNAUH/AUH/ARABQaABKwMARAAAAAAAABhAoCADRAAAAAAAAABAoEGoASsDAEQAAAAAAAAoQKFEAAAAAAAACEBB3AFB9QFB/wFByAEQAUG4ASsDAEHAASsDAEHYASsDAEH/AUH1AUGMAUH/ARACQeABKAIARQR/QfgBKAIARQVBAAsEf0GAAigCAEUFQQALBEBBLUGUAbdBtgK3QQ9BtAFB1wFB/wFB5gEQBAtB+AEoAgAEQEH4ALdB0gG3QegCt0HpALdBD0EUQSBB6wEQAUHMAEHkAbdB/AG3QRpB/wFB3wBB8wBB/wEQBEHWAEHEAbdBngK3QQ9B0gFB4QFB8AFB/wEQBAtBgAIoAgAEQEH4ALdB0gG3QegCt0HpALdBD0EUQSBB6wEQAUHsAEHsAbdB/AG3QRpB5ABB9QFBpQFB/wEQBEHWAEHEAbdBngK3QQ9B0gFB4QFB8AFB/wEQBAsLC2sBAEEQC2VlbnYAU0NPUkU6IABMSVZFUzogAEJSSUNLUzogAENMSUNLIE9SIFBSRVNTIFNQQUNFIFRPIExBVU5DSABHQU1FIE9WRVIAUFJFU1MgUiBUTyBQTEFZIEFHQUlOAFlPVSBXSU4hAA==";
+        const canvas = document.getElementById('screen');
+        const ctx = canvas.getContext('2d');
+        const fpsLabel = document.getElementById('fpsLabel');
+        const utf8Decoder = new TextDecoder('utf-8');
+        let wasmMemory = null;
+
+        const inputState = {
+            mouseX: canvas.width * 0.5,
+            mouseY: canvas.height * 0.5,
+            mouseDown: 0,
+            mouseMoved: 0,
+            keys: new Uint8Array(256)
+        };
+
+        canvas.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            inputState.mouseX = (e.clientX - rect.left) * (canvas.width / rect.width);
+            inputState.mouseY = (e.clientY - rect.top) * (canvas.height / rect.height);
+            inputState.mouseMoved = 1;
+        });
+        canvas.addEventListener('mousedown', (e) => { if (e.button === 0) inputState.mouseDown = 1; canvas.focus(); });
+        window.addEventListener('mouseup', (e) => { if (e.button === 0) inputState.mouseDown = 0; });
+        window.addEventListener('keydown', (e) => {
+            if (e.keyCode < 256) inputState.keys[e.keyCode] = 1;
+            if ([32, 37, 38, 39, 40].includes(e.keyCode)) e.preventDefault();
+        });
+        window.addEventListener('keyup', (e) => { if (e.keyCode < 256) inputState.keys[e.keyCode] = 0; });
+
+        function readCString(ptr) {
+            if (!wasmMemory || ptr === 0) return '';
+            const mem = new Uint8Array(wasmMemory.buffer);
+            let end = ptr;
+            while (end < mem.length && mem[end] !== 0) end++;
+            return utf8Decoder.decode(mem.subarray(ptr, end));
+        }
+
+        function rgba(r, g, b, a) { return `rgba(${r}, ${g}, ${b}, ${a / 255})`; }
+
+        const importObject = {
+            env: {
+                Clear: (r, g, b) => {
+                    ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                },
+                FillRect: (x, y, w, h, r, g, b, a) => {
+                    ctx.fillStyle = rgba(r, g, b, a);
+                    ctx.fillRect(x, y, w, h);
+                },
+                FillCircle: (x, y, radius, r, g, b, a) => {
+                    ctx.fillStyle = rgba(r, g, b, a);
+                    ctx.beginPath();
+                    ctx.arc(x, y, radius, 0, Math.PI * 2);
+                    ctx.fill();
+                },
+                DrawLine: (x1, y1, x2, y2, width, r, g, b, a) => {
+                    ctx.strokeStyle = rgba(r, g, b, a);
+                    ctx.lineWidth = width;
+                    ctx.beginPath();
+                    ctx.moveTo(x1, y1);
+                    ctx.lineTo(x2, y2);
+                    ctx.stroke();
+                },
+                DrawText: (textPtr, x, y, size, r, g, b, a) => {
+                    ctx.fillStyle = rgba(r, g, b, a);
+                    ctx.font = `700 ${size}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+                    ctx.fillText(readCString(textPtr), x, y);
+                },
+                DrawLabeledInt: (labelPtr, val, x, y, size, r, g, b, a) => {
+                    ctx.fillStyle = rgba(r, g, b, a);
+                    ctx.font = `700 ${size}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+                    ctx.fillText(`${readCString(labelPtr)}${val}`, x, y);
+                },
+                GetMouseX: () => inputState.mouseX,
+                GetMouseY: () => inputState.mouseY,
+                IsMouseDown: () => inputState.mouseDown,
+                HasMouseMoved: () => {
+                    const m = inputState.mouseMoved;
+                    inputState.mouseMoved = 0;
+                    return m;
+                },
+                IsKeyDown: (keyCode) => (keyCode >= 0 && keyCode < 256) ? inputState.keys[keyCode] : 0,
+                sin: Math.sin,
+                cos: Math.cos,
+                atan2: Math.atan2
+            }
+        };
+
+        function base64ToBytes(b64) {
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return bytes;
+        }
+
+        (async () => {
+            const bytes = base64ToBytes(wasmBase64);
+            const { instance } = await WebAssembly.instantiate(bytes, importObject);
+            wasmMemory = instance.exports.memory;
+            const renderFrame = instance.exports.RenderFrame;
+
+            let frames = 0;
+            let lastFpsTime = performance.now();
+
+            function loop(now) {
+                renderFrame(now * 0.001, canvas.width, canvas.height);
+
+                frames++;
+                if (now - lastFpsTime >= 500) {
+                    const fps = Math.round((frames * 1000) / (now - lastFpsTime));
+                    fpsLabel.textContent = `${fps} FPS | ${bytes.length} B`;
+                    frames = 0;
+                    lastFpsTime = now;
+                }
+                requestAnimationFrame(loop);
+            }
+
+            requestAnimationFrame(loop);
+        })();
+    </script>
+</body>
+</html>
