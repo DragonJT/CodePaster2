@@ -5,8 +5,10 @@ class Program
     static void Main()
     {
         Raylib.SetConfigFlags(ConfigFlags.ResizableWindow | ConfigFlags.MaximizedWindow);
-        Raylib.InitWindow(1100, 650, "AI Prompt & Code Notebook - Raylib_cs");
+        Raylib.InitWindow(1100, 650, "AI Code Studio - Raylib_cs");
+        Raylib.SetExitKey(KeyboardKey.Null); // Prevent Escape from closing the main IDE window
         Raylib.SetTargetFPS(60);
+
 
         Color windowBg = new Color(20, 20, 22, 255);
 

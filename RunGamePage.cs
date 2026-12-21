@@ -93,6 +93,11 @@ public class RunGamePage : Page
         try
         {
             _session.InvokeInit();
+            if (_session.IsExitRequested)
+            {
+                Manager.SwitchTo<ProjectViewPage>();
+                return;
+            }
         }
         catch (TargetInvocationException tie)
         {
@@ -179,6 +184,12 @@ public class RunGamePage : Page
         try
         {
             _session.InvokeUpdate(Raylib.GetFrameTime());
+
+            if (_session.IsExitRequested)
+            {
+                Manager.SwitchTo<ProjectViewPage>();
+                return;
+            }
 
             Raylib.BeginTextureMode(_viewportTexture);
             Raylib.ClearBackground(new Color(18, 18, 22, 255));

@@ -21,8 +21,12 @@ public class CompiledGameSession : IDisposable
     private readonly PropertyInfo? _screenMousePosProp;
     private readonly PropertyInfo? _screenMouseXProp;
     private readonly PropertyInfo? _screenMouseYProp;
+    private readonly PropertyInfo? _screenShouldCloseProp;
 
     public string ClassName { get; }
+
+    public bool IsExitRequested =>
+        _screenShouldCloseProp?.GetValue(null) is bool shouldClose && shouldClose;
 
     public CompiledGameSession(
         AssemblyLoadContext loadContext,
@@ -45,6 +49,7 @@ public class CompiledGameSession : IDisposable
         _screenMousePosProp = screenType?.GetProperty("MousePosition", BindingFlags.Public | BindingFlags.Static);
         _screenMouseXProp = screenType?.GetProperty("MouseX", BindingFlags.Public | BindingFlags.Static);
         _screenMouseYProp = screenType?.GetProperty("MouseY", BindingFlags.Public | BindingFlags.Static);
+        _screenShouldCloseProp = screenType?.GetProperty("ShouldClose", BindingFlags.Public | BindingFlags.Static);
     }
 
     public void SetViewportSize(int width, int height)
@@ -120,11 +125,13 @@ public static class RoslynRunner
                 public static Vector2 MousePosition { get; internal set; }
                 public static float MouseX { get; internal set; }
                 public static float MouseY { get; internal set; }
+                public static bool ShouldClose { get; private set; }
+
+                public static void Exit() => ShouldClose = true;
             }
             """,
             path: "__EmbeddedHostGlobals.g.cs"
         ));
-
 
         // 2. Gather metadata references
         var references = AppDomain.CurrentDomain.GetAssemblies()
